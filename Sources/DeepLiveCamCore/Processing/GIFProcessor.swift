@@ -7,9 +7,10 @@ import UniformTypeIdentifiers
 ///
 /// Decodes every frame with ImageIO, runs each through `SwapEngine` (the same
 /// swap + enhancer + forehead + opacity path used for still images) and writes
-/// a new animated GIF beside the target as `<name>.swapped.gif`. Frame delays
-/// and the infinite loop flag are preserved. A still GIF (one frame) is written
-/// back as a single-frame GIF.
+/// a new animated GIF to the caller's output URL. The app picks that URL with
+/// `OutputNaming` so the name has the models used and never overwrites a file.
+/// Frame delays and the infinite loop flag are preserved. A still GIF (one
+/// frame) is written back as a single-frame GIF.
 @available(macOS 15, *)
 
 public enum GIFProcessor {
@@ -74,15 +75,15 @@ public enum GIFProcessor {
         return frames
     }
 
-    /// Swap every frame of `targetURL` and write `<name>.swapped.gif` next to
-    /// it. `onProgress` gets 0…1. Returns the written file URL.
-    public static func process(targetURL: URL, sourceEmbedding: [Float],
+    /// Swap every frame of `targetURL` and write the animated GIF to
+    /// `outputURL`. `onProgress` gets 0…1. Returns the written file URL.
+    /// The caller owns the name and must choose a path that is safe to write
+    /// (the app uses `OutputNaming` for a unique, model-tagged name).
+    public static func process(targetURL: URL, outputURL: URL,
+                               sourceEmbedding: [Float],
                                engine: SwapEngine,
                                onProgress: @Sendable @escaping (Double) -> Void = { _ in }) throws -> URL {
         let frames = try decode(url: targetURL)
-        let outURL = targetURL.deletingPathExtension()
-            .appendingPathExtension("swapped")
-            .appendingPathExtension("gif")
         var swapped: [Frame] = []
         swapped.reserveCapacity(frames.count)
         for (i, frame) in frames.enumerated() {
@@ -91,17 +92,25 @@ public enum GIFProcessor {
             swapped.append(Frame(image: out, delay: frame.delay))
             onProgress(Double(i + 1) / Double(frames.count))
         }
-        try encode(frames: swapped, to: outURL)
-        return outURL
+        try encode(frames: swapped, to: outputURL)
+        return outputURL
     }
 
     /// Encode frames as an animated GIF (infinite loop, per-frame delays).
+    ///
+    /// Writes to a hidden temp file in the destination folder, then swaps it
+    /// onto `url` with an atomic rename. The app reserves `url` first with
+    /// `OutputNaming`, so this only replaces its own empty placeholder and a
+    /// failure never removes an earlier file. The CLI passes an explicit path
+    /// and keeps the usual replace-on-save behaviour.
     public static func encode(frames: [Frame], to url: URL) throws {
         guard !frames.isEmpty else { throw GIFError.noFrames }
         let fm = FileManager.default
-        if fm.fileExists(atPath: url.path) { try? fm.removeItem(at: url) }
+        let tempURL = url.deletingLastPathComponent()
+            .appendingPathComponent(".dlc-gif-\(UUID().uuidString).gif")
+        defer { try? fm.removeItem(at: tempURL) }
         guard let dest = CGImageDestinationCreateWithURL(
-            url as CFURL, UTType.gif.identifier as CFString, frames.count, nil) else {
+            tempURL as CFURL, UTType.gif.identifier as CFString, frames.count, nil) else {
             throw GIFError.writeFailed
         }
         let fileProps: [CFString: Any] = [
@@ -118,5 +127,8 @@ public enum GIFProcessor {
             CGImageDestinationAddImage(dest, frame.image, frameProps as CFDictionary)
         }
         guard CGImageDestinationFinalize(dest) else { throw GIFError.writeFailed }
+        // Replace the reserved placeholder (app) or explicit CLI path only
+        // after the complete GIF exists on disk.
+        try OutputNaming.replaceItem(at: url, with: tempURL)
     }
 }

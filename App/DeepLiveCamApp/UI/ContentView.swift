@@ -616,10 +616,18 @@ struct ContentView: View {
         if mode != .live, feed.running { feed.stop() }
     }
 
-    private func swappedOutputURL(for target: URL, extension ext: String) -> URL {
-        target.deletingPathExtension()
-            .appendingPathExtension("swapped")
-            .appendingPathExtension(ext)
+    /// Reserve a free, model-tagged output path beside the target. The name
+    /// has every model that made the file (swap, then enhancer, then upscaler)
+    /// and a counter (`_2`, `_3`, …) when that name is already taken. The
+    /// returned path is atomically created as an empty placeholder, so two
+    /// jobs can never claim the same name; writers replace the placeholder
+    /// once the result is complete (see `OutputNaming`).
+    nonisolated private func reserveOutputFileURL(for target: URL, ext: String,
+                                                  models: [String?]) throws -> URL {
+        let base = OutputNaming.outputBaseName(targetName: target.lastPathComponent,
+                                               models: models)
+        return try OutputNaming.reserveUniqueURL(in: target.deletingLastPathComponent(),
+                                                 baseName: base, fileExtension: ext)
     }
 
     // MARK: - Engine
@@ -703,7 +711,6 @@ struct ContentView: View {
               let targetCG = bakedCGImage(from: targetNS),
               let sourceCG else { return }
         let snap = settings.snapshot
-        let outURL = swappedOutputURL(for: targetURL, extension: "png")
         resetJobProgress()
         report(0.05, "Loading models…")
         AppLog.line("image job: target=\(targetURL.lastPathComponent) baked \(targetCG.width)x\(targetCG.height)")
@@ -722,6 +729,7 @@ struct ContentView: View {
                 // Optional whole-image upscale (image output only). Runs in
                 // small CPU tiles with progress so the app stays responsive
                 // and Cancel stops between tiles.
+                var appliedUpscaler: String?
                 if let upscaler = snap.upscalerModel, !upscaler.isEmpty {
                     await MainActor.run { self.report(0.55, "Upscaling image…") }
                     let upscaled = try engine.upscale(output) { fraction in
@@ -734,13 +742,33 @@ struct ContentView: View {
                     }
                     if let upscaled {
                         output = upscaled
+                        appliedUpscaler = upscaler
                     } else {
                         AppLog.line("image job: upscaler \(upscaler) returned no image (kept un-upscaled)")
                     }
                 }
-                await MainActor.run { self.report(0.9, "Writing \(outURL.lastPathComponent)…") }
-                try writePNG(output, to: outURL)
-                guard !Task.isCancelled else { return }
+                // A cancel during upscaling must not save a partial result.
+                try Task.checkCancellation()
+                // Model tags in pipeline order. The upscaler goes in the name
+                // only when it really produced the pixels being saved.
+                let models = engine.outputModelNames(upscalerApplied: appliedUpscaler)
+                let outURL = try self.reserveOutputFileURL(for: targetURL, ext: "png",
+                                                          models: models)
+                do {
+                    // Re-check after reserving so a cancel removes the empty
+                    // placeholder instead of leaving a 0-byte file behind.
+                    try Task.checkCancellation()
+                    await MainActor.run { self.report(0.9, "Writing \(outURL.lastPathComponent)…") }
+                    try writePNG(output, to: outURL)
+                } catch {
+                    try? FileManager.default.removeItem(at: outURL)
+                    throw error
+                }
+                guard !Task.isCancelled else {
+                    // A late cancel must not leave an unreported result behind.
+                    try? FileManager.default.removeItem(at: outURL)
+                    throw CancellationError()
+                }
                 await MainActor.run {
                     self.outputURL = outURL
                     self.resultImage = NSImage(contentsOf: outURL)
@@ -765,11 +793,11 @@ struct ContentView: View {
         let snap = settings.snapshot
         let processor = VideoProcessor()
         videoProcessor = processor
-        let silentURL = swappedOutputURL(for: targetURL, extension: "mp4")
         resetJobProgress()
         report(0, "Loading models…")
         AppLog.line("video job: target=\(targetURL.lastPathComponent)")
         jobTask = Task.detached(priority: .userInitiated) {
+            var reservedURL: URL?
             do {
                 guard let engine = self.makeEngine(settings: snap) else {
                     AppLog.line("video job: no engine (models missing?)")
@@ -777,8 +805,14 @@ struct ContentView: View {
                 }
                 let embedding = try engine.sourceEmbedding(from: sourceCG)
                 let snap = engine.settings
+                // Reserve a unique, model-tagged name beside the target. The
+                // empty placeholder is replaced atomically when encoding ends;
+                // the catch blocks remove it on error or cancel.
+                let outURL = try self.reserveOutputFileURL(
+                    for: targetURL, ext: "mp4", models: engine.outputModelNames())
+                reservedURL = outURL
                 let final = try await processor.process(
-                    input: targetURL, output: silentURL,
+                    input: targetURL, output: outURL,
                     sourceEmbedding: embedding, engine: engine, settings: snap
                 ) { fraction in
                     Task { @MainActor in
@@ -787,7 +821,13 @@ struct ContentView: View {
                         }
                     }
                 }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled else {
+                    // A late cancel removes the unreported result and its name.
+                    try? FileManager.default.removeItem(at: outURL)
+                    reservedURL = nil
+                    throw CancellationError()
+                }
+                reservedURL = nil // the finished video now owns the path
                 await MainActor.run {
                     self.outputURL = final
                     self.resetJobProgress()
@@ -795,8 +835,10 @@ struct ContentView: View {
                 }
                 AppLog.line("video job: done \(final.lastPathComponent)")
             } catch is CancellationError {
+                if let reservedURL { try? FileManager.default.removeItem(at: reservedURL) }
                 await MainActor.run { self.resetJobProgress(); self.job = .idle }
             } catch {
+                if let reservedURL { try? FileManager.default.removeItem(at: reservedURL) }
                 AppLog.line("video job FAILED: \(error.localizedDescription)")
                 await MainActor.run {
                     self.resetJobProgress()
@@ -807,7 +849,8 @@ struct ContentView: View {
         }
     }
 
-    /// Animated GIF job: swap every frame and write `<name>.swapped.gif`.
+    /// Animated GIF job: swap every frame and write a model-tagged, unique
+    /// `<name>_swapped_<models>[_N].gif` beside the target.
     private func runGIFJob(targetURL: URL) {
         guard let sourceCG else { return }
         let snap = settings.snapshot
@@ -815,14 +858,21 @@ struct ContentView: View {
         report(0.02, "Loading models…")
         AppLog.line("gif job: target=\(targetURL.lastPathComponent)")
         jobTask = Task.detached(priority: .userInitiated) {
+            var reservedURL: URL?
             do {
                 guard let engine = self.makeEngine(settings: snap) else {
                     throw SwapJobError.noModels
                 }
                 await MainActor.run { self.report(0.08, "Reading source face…") }
                 let embedding = try engine.sourceEmbedding(from: sourceCG)
+                // Reserve a unique, model-tagged GIF name beside the target;
+                // GIFProcessor replaces the placeholder after all frames encode.
+                let targetOutURL = try self.reserveOutputFileURL(
+                    for: targetURL, ext: "gif", models: engine.outputModelNames())
+                reservedURL = targetOutURL
                 let outURL = try GIFProcessor.process(
-                    targetURL: targetURL, sourceEmbedding: embedding, engine: engine
+                    targetURL: targetURL, outputURL: targetOutURL,
+                    sourceEmbedding: embedding, engine: engine
                 ) { fraction in
                     Task { @MainActor in
                         if case .working = self.job {
@@ -831,7 +881,13 @@ struct ContentView: View {
                         }
                     }
                 }
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled else {
+                    // A late cancel removes the unreported result and its name.
+                    try? FileManager.default.removeItem(at: outURL)
+                    reservedURL = nil
+                    throw CancellationError()
+                }
+                reservedURL = nil // the finished GIF now owns the path
                 await MainActor.run {
                     self.outputURL = outURL
                     self.resultImage = NSImage(contentsOf: outURL)
@@ -840,8 +896,10 @@ struct ContentView: View {
                 }
                 AppLog.line("gif job: done \(outURL.lastPathComponent)")
             } catch is CancellationError {
+                if let reservedURL { try? FileManager.default.removeItem(at: reservedURL) }
                 await MainActor.run { self.resetJobProgress(); self.job = .idle }
             } catch {
+                if let reservedURL { try? FileManager.default.removeItem(at: reservedURL) }
                 AppLog.line("gif job FAILED: \(error.localizedDescription)")
                 await MainActor.run {
                     self.resetJobProgress()

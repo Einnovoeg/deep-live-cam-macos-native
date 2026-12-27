@@ -55,10 +55,21 @@ public final class VideoProcessor: @unchecked Sendable {
 
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
 
-    public func process(input: URL, output silentURL: URL,
+    /// Decode `input`, swap every frame, and write the finished video to
+    /// `output`. The caller chooses a free, model-tagged path (the app
+    /// reserves it with `OutputNaming`). All intermediates are hidden temp
+    /// files in the same folder; the finished file is renamed onto `output`
+    /// atomically, so an error or cancel never replaces an earlier file.
+    public func process(input: URL, output: URL,
                         sourceEmbedding: [Float], engine: SwapEngine,
                         settings: SwapSettings,
                         onProgress: @Sendable @escaping (Double) -> Void) async throws -> URL {
+        let fm = FileManager.default
+        // Temporary silent video in the same folder as the final output so the
+        // last move (or mux) is quick; the UUID keeps it away from user files.
+        let silentURL = output.deletingLastPathComponent()
+            .appendingPathComponent(".dlc-silent-\(UUID().uuidString).mp4")
+        defer { try? fm.removeItem(at: silentURL) }
         let asset = AVAsset(url: input)
         guard let track = try await asset.loadTracks(withMediaType: .video).first else {
             throw SwapEngine.SwapError.inference("No video track found.")
@@ -87,7 +98,6 @@ public final class VideoProcessor: @unchecked Sendable {
         }
         reader.add(readerOutput)
 
-        try? FileManager.default.removeItem(at: silentURL)
         let writer = try AVAssetWriter(outputURL: silentURL, fileType: .mp4)
         let codec: AVVideoCodecType = settings.useHEVC ? .hevc : .h264
         let videoSettings: [String: Any] = [
@@ -192,18 +202,29 @@ public final class VideoProcessor: @unchecked Sendable {
         }
         onProgress(1.0)
 
+        // Put the original audio back when asked and when the input has audio.
+        // On mux success the final file is at `output`; otherwise fall back to
+        // the silent video by renaming it onto the reserved path.
         if settings.keepAudio,
-           !(try await asset.loadTracks(withMediaType: .audio)).isEmpty {
-            return try await muxAudio(original: input, silentVideo: silentURL)
+           !(try await asset.loadTracks(withMediaType: .audio)).isEmpty,
+           (try? await muxAudio(original: input, silentVideo: silentURL,
+                                output: output)) == true {
+            return output
         }
-        return silentURL
+        try OutputNaming.replaceItem(at: output, with: silentURL)
+        return output
     }
 
-    /// Merge original audio with the swapped silent video (cf. restore_audio).
-    private func muxAudio(original: URL, silentVideo: URL) async throws -> URL {
-        let final = silentVideo.deletingLastPathComponent()
-            .appendingPathComponent(silentVideo.deletingPathExtension().lastPathComponent + "-audio.mp4")
-        try? FileManager.default.removeItem(at: final)
+    /// Merge original audio with the swapped silent video at `output`
+    /// (cf. restore_audio). Exports to a hidden temp file, then renames it onto
+    /// the reserved path. Returns false (or throws) when export cannot run or
+    /// fails, so the caller can keep the silent video instead.
+    private func muxAudio(original: URL, silentVideo: URL, output: URL) async throws -> Bool {
+        let fm = FileManager.default
+        // AVAssetExportSession needs a path that does not exist yet.
+        let muxURL = output.deletingLastPathComponent()
+            .appendingPathComponent(".dlc-mux-\(UUID().uuidString).mp4")
+        defer { try? fm.removeItem(at: muxURL) }
         let composition = AVMutableComposition()
         let videoAsset = AVAsset(url: silentVideo)
         let audioAsset = AVAsset(url: original)
@@ -211,7 +232,7 @@ public final class VideoProcessor: @unchecked Sendable {
               let aTrack = try await audioAsset.loadTracks(withMediaType: .audio).first,
               let vComp = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
               let aComp = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
-            return silentVideo // fall back to silent output
+            return false // caller falls back to the silent video
         }
         let vRange = try await videoAsset.load(.duration)
         try vComp.insertTimeRange(CMTimeRange(start: .zero, duration: vRange), of: vTrack, at: .zero)
@@ -219,12 +240,14 @@ public final class VideoProcessor: @unchecked Sendable {
         let use = CMTimeMinimum(vRange, aRange)
         try aComp.insertTimeRange(CMTimeRange(start: .zero, duration: use), of: aTrack, at: .zero)
         guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
-            return silentVideo
+            return false
         }
-        session.outputURL = final
+        session.outputURL = muxURL
         session.outputFileType = .mp4
         await session.export()
-        return session.status == .completed ? final : silentVideo
+        guard session.status == .completed else { return false }
+        try OutputNaming.replaceItem(at: output, with: muxURL)
+        return true
     }
 }
 

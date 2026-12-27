@@ -237,6 +237,17 @@ public final class SwapEngine: @unchecked Sendable {
         "\(swapModelName) (\(swapSize)px, \(swapBackend.rawValue)) · ArcFace: \(arcBackend.rawValue)"
     }
 
+    /// Model file names used by this engine, in pipeline order, for output
+    /// file names: the face-swap model, then the enhancer when one is selected,
+    /// then the upscaler only when the caller confirms it was applied.
+    public func outputModelNames(upscalerApplied: String? = nil) -> [String?] {
+        var names: [String?] = [swapModelName, settings.resolvedEnhancerModel]
+        if let upscalerApplied, !upscalerApplied.isEmpty {
+            names.append(upscalerApplied)
+        }
+        return names
+    }
+
     /// Upstream 2.2 forehead gradient (`_forehead_gradient`): returns the
     /// fade start and end rows in target-image coordinates, or nil when the
     /// forehead control is at full swap (height >= 1). Rows above `start` keep

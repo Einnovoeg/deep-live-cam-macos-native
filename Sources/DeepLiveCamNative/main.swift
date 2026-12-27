@@ -120,16 +120,12 @@ private func swapFiles(source: String, target: String, out: String, many: Bool) 
         let emb = try engine.sourceEmbedding(from: srcCG)
         if GIFProcessor.isGIF(tgtURL) {
             // Animated GIF target: swap every frame and keep delays/looping.
-            let final = try GIFProcessor.process(targetURL: tgtURL, sourceEmbedding: emb,
-                                                 engine: engine) { fraction in
+            // The CLI writes to the explicit path the caller gave.
+            _ = try GIFProcessor.process(targetURL: tgtURL,
+                                         outputURL: URL(fileURLWithPath: out),
+                                         sourceEmbedding: emb,
+                                         engine: engine) { fraction in
                 print(String(format: "[swap-gif] %.0f%%", fraction * 100))
-            }
-            let dest = URL(fileURLWithPath: out)
-            if dest.path != final.path {
-                if FileManager.default.fileExists(atPath: dest.path) {
-                    try FileManager.default.removeItem(at: dest)
-                }
-                try FileManager.default.moveItem(at: final, to: dest)
             }
             print("[swap] wrote \(out)")
         } else {

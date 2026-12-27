@@ -20,10 +20,18 @@ there is no Python runtime inside the app bundle.
 - **Image mode** — swap a source face onto a target photo (PNG, JPEG, BMP,
   HEIC), with one-click *Swap source & target*.
 - **GIF mode** — choose an animated `.gif` as the target; every frame is swapped
-  and written to `<name>.swapped.gif` with the original frame delays and loop
-  count preserved.
+  and written beside the target as `<name>_swapped_<swap-model>[_<enhancer>][_N].gif`
+  with the original frame delays and loop count preserved.
 - **Video mode** — swap every frame of a video with AVFoundation, keeping the
   original audio and frame rate; H.264 or HEVC output.
+- **Model-tagged output names with a save counter** — every automatic save
+  (image, GIF, video) is written beside the target with the models used in the
+  file name: `<name>_swapped_<swap-model>[_<enhancer>][_<upscaler>].<ext>`.
+  The enhancer tag appears when a face enhancer is on. The upscaler tag appears
+  for images when the upscaler was applied. If a file with that name already
+  exists, `_2`, `_3`, `_4`, … is added before the extension. Earlier results
+  are never overwritten, even if you change settings and run the same models
+  again.
 - **CSCS 256 swapper (three files as one)** — pick `cscs_256.onnx` in the
   swapper list. The app automatically runs its two companion files,
   `cscs_arcface_model.onnx` and `cscs_id_adapter.onnx`, to build the CSCS
@@ -196,6 +204,7 @@ Sources/DeepLiveCamCore/
     AsyncLiveSwapper.swift          Off-loop live swapping (upstream 2.2)
     MediaJobs.swift                 Image + video (AVFoundation) pipeline
     GIFProcessor.swift              Animated GIF decode / swap / encode
+    OutputNaming.swift              Model-tagged, no-overwrite output file names
     EngineCache.swift               Warm engine reuse for repeat jobs
     SwapSettings.swift              Swap options (incl. forehead mask)
   Models/                           Catalog, ModelStore, ModelSelection, Downloads,

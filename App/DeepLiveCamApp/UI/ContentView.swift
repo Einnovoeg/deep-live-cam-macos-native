@@ -276,10 +276,11 @@ struct ContentView: View {
             ModelManagerView()
         }
         .sheet(isPresented: $showComparison) {
-            if let targetImage, let sourceCG,
+            if let targetImage, let sourceCG, let targetURL,
                let targetCG = bakedCGImage(from: targetImage) {
                 ComparisonView(viewModel: ComparisonViewModel(
                     sourceCG: sourceCG, targetCG: targetCG, originalImage: targetImage,
+                    targetURL: targetURL,
                     settings: settings.snapshot,
                     availableModels: swapperOptions.map(\.name)))
             } else {

@@ -24,14 +24,17 @@ there is no Python runtime inside the app bundle.
   with the original frame delays and loop count preserved.
 - **Video mode** — swap every frame of a video with AVFoundation, keeping the
   original audio and frame rate; H.264 or HEVC output.
-- **Model-tagged output names with a save counter** — every automatic save
-  (image, GIF, video) is written beside the target with the models used in the
-  file name: `<name>_swapped_<swap-model>[_<enhancer>][_<upscaler>].<ext>`.
+- **Model-tagged output names with a save counter** — every in-app save
+  (image, GIF, video, and the Comparison Matrix's selected result) is written
+  beside the target with the models used in the file name:
+  `<name>_swapped_<swap-model>[_<enhancer>][_<upscaler>].<ext>`.
   The enhancer tag appears when a face enhancer is on. The upscaler tag appears
   for images when the upscaler was applied. If a file with that name already
   exists, `_2`, `_3`, `_4`, … is added before the extension. Earlier results
   are never overwritten, even if you change settings and run the same models
-  again.
+  again. In the Comparison Matrix, *Save selected* saves the chosen model's
+  result beside the target with the same rule:
+  `<name>_swapped_<selected-model>[_<enhancer>][_N].png`.
 - **CSCS 256 swapper (three files as one)** — pick `cscs_256.onnx` in the
   swapper list. The app automatically runs its two companion files,
   `cscs_arcface_model.onnx` and `cscs_id_adapter.onnx`, to build the CSCS
@@ -45,7 +48,8 @@ there is no Python runtime inside the app bundle.
 - **Comparison Matrix (image mode)** — pick several installed face-swap models,
   process the target image with each one, and view all results in a grid. Click
   any tile to compare the original image with that model's result using a
-  draggable before/after slider, then save the result you prefer.
+  draggable before/after slider, then save the result you prefer as a PNG
+  beside the target with the same model-tagged name and save counter.
 - **Face masking — Forehead** — ported from upstream 2.2: keep more of the
   target's original hairline and forehead (0% = full swap, 100% = fades in at
   the eyebrows).

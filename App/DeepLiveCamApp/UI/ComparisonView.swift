@@ -9,6 +9,12 @@ struct ComparisonOutput: Identifiable {
     let id: String
     let modelName: String
     let image: NSImage?
+    /// Exact pixels produced by the engine (nil on failure); saved as-is.
+    let cgImage: CGImage?
+    /// Model files that made this result, from `SwapEngine.outputModelNames()`
+    /// (selected swap model, then the enhancer when one is selected). Used for
+    /// the model-tagged output file name, same as the main image job.
+    let modelNames: [String?]
     let error: String?
 }
 
@@ -22,6 +28,8 @@ final class ComparisonViewModel {
     let sourceCG: CGImage
     let targetCG: CGImage
     let originalImage: NSImage
+    /// Target image file. Saved results go beside it with a model-tagged name.
+    let targetURL: URL
     let settings: SwapSettings
     /// Installed runnable face-swapper files the user can compare.
     let availableModels: [String]
@@ -30,6 +38,8 @@ final class ComparisonViewModel {
     var results: [ComparisonOutput] = []
     /// Model file currently shown in the slider; nil shows the original only.
     var selectedResultID: String?
+    /// Last saved comparison result (enables "Show in Finder"); nil until a save.
+    var savedURL: URL?
     var busy = false
     var progressText = ""
     var progressFraction = 0.0
@@ -42,10 +52,11 @@ final class ComparisonViewModel {
     @ObservationIgnored private var eta = ProgressETA()
 
     init(sourceCG: CGImage, targetCG: CGImage, originalImage: NSImage,
-         settings: SwapSettings, availableModels: [String]) {
+         targetURL: URL, settings: SwapSettings, availableModels: [String]) {
         self.sourceCG = sourceCG
         self.targetCG = targetCG
         self.originalImage = originalImage
+        self.targetURL = targetURL
         self.settings = settings
         self.availableModels = availableModels
         self.selectedModels = Set(availableModels)
@@ -76,6 +87,7 @@ final class ComparisonViewModel {
         }
         results = []
         selectedResultID = nil
+        savedURL = nil
         busy = true
         progressFraction = 0
         progressText = "Loading models…"
@@ -104,7 +116,8 @@ final class ComparisonViewModel {
                     NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height))
                 }
                 return ComparisonOutput(id: out.model, modelName: out.model,
-                                        image: image, error: out.error)
+                                        image: image, cgImage: out.image,
+                                        modelNames: out.modelNames, error: out.error)
             }
             if self.selectedResultID == nil {
                 self.selectedResultID = self.results.first { $0.image != nil }?.id
@@ -133,6 +146,7 @@ final class ComparisonViewModel {
     private struct RawOutput: @unchecked Sendable {
         let model: String
         let image: CGImage?
+        let modelNames: [String?]
         let error: String?
     }
 
@@ -143,7 +157,7 @@ final class ComparisonViewModel {
     ) -> [RawOutput] {
         var outputs: [RawOutput] = []
         guard let dir = InstalledModels.modelsDir() else {
-            return models.map { RawOutput(model: $0, image: nil,
+            return models.map { RawOutput(model: $0, image: nil, modelNames: [],
                                           error: "Models folder not found.") }
         }
         var embedding: [Float]?
@@ -159,17 +173,21 @@ final class ComparisonViewModel {
                     embedding = try engine.sourceEmbedding(from: sourceCG)
                 }
                 guard let emb = embedding else {
-                    outputs.append(RawOutput(model: model, image: nil,
+                    outputs.append(RawOutput(model: model, image: nil, modelNames: [],
                                              error: "No face found in the source image."))
                     onStep(index + 1)
                     continue
                 }
                 let swapped = try engine.process(targetCG, sourceEmbedding: emb)
-                outputs.append(RawOutput(model: model, image: swapped, error: nil))
+                // Capture the engine's own model list (swap model, then the
+                // enhancer when one is selected) so the saved file name uses
+                // the same rule as every other in-app save.
+                outputs.append(RawOutput(model: model, image: swapped,
+                                         modelNames: engine.outputModelNames(), error: nil))
             } catch is CancellationError {
                 break
             } catch {
-                outputs.append(RawOutput(model: model, image: nil,
+                outputs.append(RawOutput(model: model, image: nil, modelNames: [],
                                          error: error.localizedDescription))
             }
             onStep(index + 1)
@@ -177,20 +195,48 @@ final class ComparisonViewModel {
         return outputs
     }
 
-    /// Save the selected model result as a PNG with a Save panel.
+    /// Save the selected model result as a PNG beside the target image.
+    ///
+    /// This uses the same naming rule and save counter as every other
+    /// automatic save (see `OutputNaming`):
+    ///
+    ///     <target-stem>_swapped_<selected-model>[_<enhancer>][_N].png
+    ///
+    /// The selected matrix model is in the name, then the face enhancer when
+    /// one is selected (the engine's own `outputModelNames()` list, so the
+    /// tags match the main image job). The matrix does not upscale, so there
+    /// is no upscaler tag. The first free name is reserved atomically (`_2`,
+    /// `_3`, … when needed), the exact engine pixels are written as PNG to a
+    /// hidden temp file, and a POSIX rename moves it onto the reserved path.
+    /// An earlier result is never overwritten, and a failed save leaves no
+    /// empty or partial file behind.
     func saveSelected() {
-        guard let output = selectedOutput, let image = output.image,
-              let cg = bakedCGImage(from: image) else { return }
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.png]
-        panel.nameFieldStringValue = "comparison-\(output.modelName.replacingOccurrences(of: ".onnx", with: "")).png"
-        panel.message = "Save this comparison result"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let output = selectedOutput, let cg = output.cgImage else { return }
+        let fm = FileManager.default
+        let directory = targetURL.deletingLastPathComponent()
+        let base = OutputNaming.outputBaseName(
+            targetName: targetURL.lastPathComponent,
+            models: output.modelNames)
+        // Hidden temp file in the same folder so the final rename is atomic
+        // and can never touch an earlier result.
+        let tempURL = directory.appendingPathComponent(
+            ".dlc-compare-\(UUID().uuidString).png")
+        var reservedURL: URL?
         do {
-            try writePNG(cg, to: url)
+            let url = try OutputNaming.reserveUniqueURL(in: directory, baseName: base,
+                                                        fileExtension: "png")
+            reservedURL = url
+            try writePNG(cg, to: tempURL)
+            try OutputNaming.replaceItem(at: url, with: tempURL)
+            savedURL = url
             statusMessage = "Saved \(url.lastPathComponent)."
+            AppLog.line("comparison save: \(url.lastPathComponent)")
         } catch {
+            // Clean up the empty placeholder and any temp file on failure.
+            if let reservedURL { try? fm.removeItem(at: reservedURL) }
+            try? fm.removeItem(at: tempURL)
             statusMessage = error.localizedDescription
+            AppLog.line("comparison save FAILED: \(error.localizedDescription)")
         }
     }
 }
@@ -251,9 +297,15 @@ struct ComparisonView: View {
                     Button("Cancel") { model.cancel() }
                         .help("Stop the comparison run.")
                 }
-                Button("Save selected…") { model.saveSelected() }
+                Button("Save selected") { model.saveSelected() }
                     .disabled(model.selectedOutput?.image == nil || model.busy)
-                    .help("Save the selected model result as a PNG file.")
+                    .help("Save the selected model result as a PNG beside the target image. The name has the target name, the model, the enhancer when on, and a counter, so earlier saves are not overwritten.")
+                if let savedURL = model.savedURL {
+                    Button("Show in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([savedURL])
+                    }
+                    .help("Show the last saved comparison result in Finder.")
+                }
 
                 Spacer()
                 Text(model.statusMessage)

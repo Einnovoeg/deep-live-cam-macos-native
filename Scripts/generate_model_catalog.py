@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Regenerate the model catalog embedded in ModelCatalog.swift.
+
+Reads the HuggingFace tree API for the repo the app downloads from
+(`hacksider/deep-live-cam`), classifies every file, and rewrites the array
+between the `catalog:begin` / `catalog:end` markers in
+`Sources/DeepLiveCamCore/Models/ModelCatalog.swift`.
+
+Usage:
+    python3 Scripts/generate_model_catalog.py            # rewrite the array
+    python3 Scripts/generate_model_catalog.py --check     # exit 1 if it drifts
+    python3 Scripts/generate_model_catalog.py --list      # print the catalog
+
+Sizes come straight from the API and must be byte-exact: ModelDownloader
+verifies every transfer against them and discards a mismatch.
+"""
+
+import argparse
+import json
+import re
+import sys
+import urllib.request
+from pathlib import Path
+
+REPO = "hacksider/deep-live-cam"
+API = f"https://huggingface.co/api/models/{REPO}/tree/main?recursive=true"
+ROOT = Path(__file__).resolve().parent.parent
+SWIFT = ROOT / "Sources/DeepLiveCamCore/Models/ModelCatalog.swift"
+BEGIN = "// catalog:begin (generated — do not hand-edit)"
+END = "// catalog:end"
+
+# Files that aren't models (docs, packaging junk, unrelated bundles).
+SKIP_SUFFIX = (
+    ".gitattributes", "README.md", "instructions.txt", ".whl", ".dll",
+    ".bak", "download_models.py", ".png", ".metadata", ".json",
+)
+SKIP_PREFIX = ("FLUX",)
+
+CATEGORY_ORDER = ["swap", "enhancer", "upscaler", "analysis", "matting",
+                  "animation", "utility"]
+
+# Curated descriptions for the models the app actually runs (others get a
+# category-level blurb).
+DESCRIPTIONS = {
+    "inswapper_128.onnx": "InsightFace inswapper, 128px - the upstream default swap model.",
+    "inswapper_128_fp16.onnx": "Half-precision inswapper - about half the size, faster on CPU.",
+    "reswapper_128.onnx": "Reswapper 128px - sharper ResNet swapper, drop-in for inswapper.",
+    "reswapper_256.onnx": "Reswapper 256px - higher-resolution swap, heavier.",
+    "hyperswap_1a_256.onnx": "Hyperswap 256px (variant A) - high-resolution swapper.",
+    "hyperswap_1b_256.onnx": "Hyperswap 256px (variant B) - high-resolution swapper.",
+    "hyperswap_1c_256.onnx": "Hyperswap 256px (variant C) - high-resolution swapper.",
+    "InStyleSwapper256_Version_A.fp16.onnx": "InStyleSwapper 256px fp16 (A) - stylised identity swap.",
+    "InStyleSwapper256_Version_B.fp16.onnx": "InStyleSwapper 256px fp16 (B) - stylised identity swap.",
+    "InStyleSwapper256_Version_C.fp16.onnx": "InStyleSwapper 256px fp16 (C) - stylised identity swap.",
+    "simswap_512_unoff.onnx": "SimSwap 512px (unofficial ONNX port) - alternative swapper architecture.",
+    "cscs_256.onnx": "CSCS 256px swapper (pairs with the CSCS identity adapter).",
+    "cscs_id_adapter.onnx": "CSCS identity adapter used together with cscs_256.",
+    "GPEN-BFR-256.onnx": "GPEN-BFR face enhancer at 256px - fast.",
+    "GPEN-BFR-512.onnx": "GPEN-BFR face enhancer at 512px - more detail, slower.",
+    "gfpgan-1024.onnx": "GFPGAN face enhancer (1024 generator from 512px crops) - the Python default.",
+    "GFPGANv1.4.onnx": "GFPGAN v1.4 face enhancer, ONNX export.",
+    "Real-ESRGAN-x4plus.onnx": "Real-ESRGAN x4 general image upscaler.",
+    "RealESRGAN_x2plus.fp16.onnx": "Real-ESRGAN x2 (fp16) general upscaler.",
+    "4x-UltraSharpV2_fp32_op17.onnx": "4x-UltraSharp x4 upscaler (opset 17), crisp edges.",
+    "buffalo_l/buffalo_l/w600k_r50.onnx": "ArcFace w600k_r50 recognition embedding - required for face matching.",
+    "buffalo_l/buffalo_l/det_10g.onnx": "RetinaFace detector - required for precise swap landmarks.",
+    "buffalo_l/buffalo_l/2d106det.onnx": "106-point face landmark model (buffalo_l pack).",
+    "buffalo_l/buffalo_l/1k3d68.onnx": "3D 68-point landmark model (buffalo_l pack).",
+    "buffalo_l/buffalo_l/genderage.onnx": "Gender + age estimator (buffalo_l pack).",
+    "cscs_arcface_model.onnx": "CSCS ArcFace identity backbone.",
+    "ghost_arcface_backbone.onnx": "GHOST ArcFace identity backbone.",
+    "simswap_arcface_model.onnx": "SimSwap ArcFace identity backbone.",
+    "modnet_photographic_portrait_matting.onnx": "MODNet photographic portrait matting (background removal).",
+    "xseg.onnx": "XSeg face segmentation mask.",
+    "ghost2/segformer_B5_ce.onnx": "SegFormer-B5 segmentation model (GHOST pipeline).",
+    "rife.onnx": "RIFE frame interpolation - smooth low-fps video.",
+    "best_unet_model.onnx": "Experimental U-Net model.",
+    "liveportrait/live_portrait_generator.onnx": "LivePortrait generator (ONNX).",
+    "live_portrait/warping_spade.onnx": "LivePortrait warping (SPADE) module (ONNX).",
+    "liveportrait_onnx/generator_fix_grid.onnx": "LivePortrait generator with fixed grid (ONNX).",
+    "aging/styleganex_age.onnx": "StyleGANEX age-transformation generator.",
+    "gpavatar_one_model.ckpt": "GP Avatar head/gaze model (PyTorch).",
+}
+
+CATEGORY_BLURB = {
+    "swap": "Face swap model.",
+    "enhancer": "Face enhancement model.",
+    "upscaler": "Image upscaling model.",
+    "analysis": "Face analysis model (detection / embedding / attributes).",
+    "matting": "Segmentation / matting model.",
+    "animation": "Animation / retargeting model (LivePortrait / GHOST family).",
+    "utility": "Auxiliary model from the Deep-Live-Cam collection.",
+}
+
+
+def fetch() -> list[dict]:
+    request = urllib.request.Request(API, headers={"User-Agent": "DLC-catalog-gen"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        tree = json.load(response)
+    return [item for item in tree if item["type"] == "file"]
+
+
+def fmt(path: str) -> str:
+    if path.endswith(".onnx"):
+        return "ONNX"
+    if path.endswith(".safetensors"):
+        return "SafeTensors"
+    if path.endswith((".pth", ".ckpt", ".pth.tar")):
+        return "PyTorch"
+    return "Other"
+
+
+def category(path: str, name: str) -> str:
+    if path.startswith("buffalo_l/"):
+        return "analysis"
+    if re.search(r"(inswapper|reswapper|hyperswap|InStyleSwapper|simswap_512|cscs_256|cscs_id_adapter)", name):
+        return "swap"
+    if re.search(r"(GFPGAN|gfpgan|GPEN)", name):
+        return "enhancer"
+    if re.search(r"(ESRGAN|UltraSharp)", name):
+        return "upscaler"
+    if re.search(r"(arcface|ArcFace)", name):
+        return "analysis"
+    if re.search(r"(matting|xseg|segformer)", name):
+        return "matting"
+    if re.search(r"(liveportrait|live_portrait|ghost|gpavatar|styleganex|motion_extractor|appearance_feature|spade_generator|warping_module)", path):
+        return "animation"
+    return "utility"
+
+
+def support(path: str, cat: str, kind: str) -> str:
+    if kind != "ONNX":
+        return "downloadOnly"
+    if cat in ("swap", "enhancer", "upscaler"):
+        return "supported"
+    if path.startswith("buffalo_l/"):
+        return "supported"
+    return "downloadOnly"
+
+
+def destination(path: str) -> str:
+    return "insightface" if path.startswith("buffalo_l/buffalo_l/") else "models"
+
+
+def describe(path: str, name: str, cat: str) -> str:
+    return DESCRIPTIONS.get(path) or DESCRIPTIONS.get(name) or CATEGORY_BLURB[cat]
+
+
+def build(files: list[dict]) -> list[tuple]:
+    entries = []
+    for item in files:
+        path, size = item["path"], item["size"]
+        if path.startswith(SKIP_PREFIX) or path.endswith(SKIP_SUFFIX):
+            continue
+        name = path.rsplit("/", 1)[-1]
+        cat = category(path, name)
+        kind = fmt(path)
+        entries.append((path, name, size, cat, destination(path),
+                        support(path, cat, kind), kind, describe(path, name, cat)))
+    entries.sort(key=lambda e: (CATEGORY_ORDER.index(e[3]), e[1].lower()))
+    return entries
+
+
+def render(entries: list[tuple]) -> str:
+    def esc(text: str) -> str:
+        return text.replace("\\", "\\\\").replace('"', '\\"')
+    lines = []
+    for path, name, size, cat, dest, sup, kind, desc in entries:
+        lines.append(
+            '        CatalogEntry(name: "%s", remotePath: "%s", size: %d, '
+            'category: .%s, destination: .%s, support: .%s, format: "%s", '
+            'summary: "%s"),'
+            % (esc(name), esc(path), size, cat, dest, sup, kind, esc(desc)))
+    return "\n".join(lines)
+
+
+def patch(swift_text: str, body: str) -> str:
+    start = swift_text.index(BEGIN) + len(BEGIN)
+    end = swift_text.index(END)
+    return swift_text[:start] + "\n" + body + "\n        " + swift_text[end:]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true",
+                        help="exit 1 if the committed catalog is stale")
+    parser.add_argument("--list", action="store_true",
+                        help="print entries instead of writing")
+    args = parser.parse_args()
+
+    entries = build(fetch())
+    body = render(entries)
+    text = SWIFT.read_text()
+
+    if args.list:
+        for row in entries:
+            print(f"{row[2]:>12}  {row[3]:<9} {row[5]:<12} {row[0]}")
+        print(f"{len(entries)} entries")
+        return 0
+
+    updated = patch(text, body)
+    if args.check:
+        if updated == text:
+            print(f"catalog up to date ({len(entries)} entries)")
+            return 0
+        print("catalog is STALE — run Scripts/generate_model_catalog.py", file=sys.stderr)
+        return 1
+
+    SWIFT.write_text(updated)
+    print(f"wrote {len(entries)} entries to {SWIFT.relative_to(ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

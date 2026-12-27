@@ -1,0 +1,247 @@
+# Deep Live Cam — macOS Native (v1.0)
+
+A native macOS face-swap app written in Swift/SwiftUI, built as an independent
+macOS port of [Deep-Live-Cam](https://github.com/hacksider/deep-live-cam) by
+**hacksider and contributors**. It runs the same ONNX model files directly on
+Apple Silicon through ONNX Runtime with the CoreML execution provider (ANE) —
+there is no Python runtime inside the app bundle.
+
+> **Use responsibly.** Get consent before using a real person's face and label
+> any output as a deepfake when you share it. You are responsible for how you
+> use this software. See the upstream project's ethics statement.
+
+---
+
+## What it does
+
+- **Camera mode** — live webcam face swap with Vision face boxes. An optional
+  **Async live swap** toggle runs the model off the camera loop so the preview
+  stays responsive on slower hardware.
+- **Image mode** — swap a source face onto a target photo (PNG, JPEG, BMP,
+  HEIC), with one-click *Swap source & target*.
+- **GIF mode** — choose an animated `.gif` as the target; every frame is swapped
+  and written to `<name>.swapped.gif` with the original frame delays and loop
+  count preserved.
+- **Video mode** — swap every frame of a video with AVFoundation, keeping the
+  original audio and frame rate; H.264 or HEVC output.
+- **Comparison Matrix (image mode)** — pick several installed face-swap models,
+  process the target image with each one, and view all results in a grid. Click
+  any tile to compare the original image with that model's result using a
+  draggable before/after slider, then save the result you prefer.
+- **Face masking — Forehead** — ported from upstream 2.2: keep more of the
+  target's original hairline and forehead (0% = full swap, 100% = fades in at
+  the eyebrows).
+- **Enhancement** — optional GFPGAN / GPEN face enhancer and Real-ESRGAN /
+  4x-UltraSharp whole-image upscaler (image output).
+- **Model Manager** — browse a catalog of the full
+  [`hacksider/deep-live-cam`](https://huggingface.co/hacksider/deep-live-cam/tree/main)
+  HuggingFace collection, see installed and on-disk sizes, download or remove
+  individual files with resume support and size verification, and point the
+  models / InsightFace folders at another drive.
+- **Model updates in the UI** — *Check for model updates* asks HuggingFace for
+  the current file list, lists new files and upstream size changes, and lets
+  you download newly published ONNX models without updating the app.
+- **Main-window model pickers** — choose the face-swap model and face enhancer
+  directly from the sidebar; picks persist across launches.
+- **Draft controls** — many-faces, mouth mask, opacity, sharpness.
+
+## What does not work yet / needs work
+
+Honest list — help is welcome on any of these:
+
+- **Animation / segmentation models** (LivePortrait, GHOST, MODNet, XSeg, RIFE,
+  SAM2) can be downloaded from the catalog but no native runtime drives them
+  yet; they are tagged *download-only*.
+- **`map-faces` clustering UI** from the Python app is not ported.
+- **Poisson blending** is not ported (no native seamless clone); the app uses
+  feathered paste-back instead.
+- **Optional NSFW gate (`opennsfw2`)** is not included (it is off by default in
+  the Python app too).
+- **Comparison Matrix** works in image mode. It does not yet compare animated
+  GIFs frame by frame or compare enhancer / upscaler combinations.
+- **Async live swap** intentionally shows the most recent finished swap, so on
+  very slow hardware the face can trail the camera. Turn it off for the
+  synchronous path.
+- **Upstream UI layouts** (Simple view / compact layout) are not ported; this
+  app has its own SwiftUI layout. Upstream 2.2 behaviour changes (forehead
+  mask, async live swap, enhancer fix, TLS verification in downloads) are
+  integrated.
+- **Platforms**: Apple Silicon macOS only (macOS 15 or newer). Intel Macs,
+  Windows, and Linux are not supported by this native port.
+- **GIF transparency / palettes**: animated GIFs are re-encoded as standard
+  indexed GIFs; very unusual palettes or partial-frame optimisations are not
+  reproduced.
+- **Model update check** downloads new `.onnx` files; non-ONNX upstream files
+  are listed but not downloadable from the app.
+
+**Found a bug or want to fix one of these?** Please open an issue or pull
+request on the GitHub repository. Contributions, bug reports, and help fixing
+the items above are very welcome.
+
+---
+
+## Dependencies
+
+### Build / runtime
+
+| Dependency | Version | Notes |
+|---|---|---|
+| macOS | 15.0 or newer | Apple Silicon (arm64) |
+| Xcode / Swift toolchain | Swift 6 toolchain (verified with Xcode 27.3) | Full Xcode needed for `swift test`; Command Line Tools can build the app |
+| ONNX Runtime | 1.28.0 (osx-arm64, with CoreML EP) | MIT License. Not committed to the repository — see below |
+| Apple frameworks | AVFoundation, Vision, CoreImage, SwiftUI, ImageIO, UniformTypeIdentifiers | Included with macOS |
+
+### Models (downloaded separately, not in the repository)
+
+| Source | What it provides | License / credit |
+|---|---|---|
+| [`hacksider/deep-live-cam`](https://huggingface.co/hacksider/deep-live-cam/tree/main) on HuggingFace | Face swappers (`inswapper_128`, `inswapper_128_coreml`, reswapper, hyperswap, …), enhancers (GFPGAN, GPEN), upscalers, and the rest of the catalog | See the model repository; credit to the upstream Deep-Live-Cam project |
+| [InsightFace](https://github.com/deepinsight/insightface) `buffalo_l` pack | `w600k_r50.onnx` (ArcFace recognition), `det_10g.onnx` (RetinaFace detection) | MIT License — DeepInsight / InsightFace authors |
+| `inswapper_128` (InsightFace) | Face-swap weights, with the InsightFace embedding map | See InsightFace model terms; non-commercial / research use terms apply |
+
+The app includes the full download catalog in `Sources/DeepLiveCamCore/Models/ModelCatalog.swift`
+(generated by `Scripts/generate_model_catalog.py`). The **Model Manager** can
+download the minimum required set automatically.
+
+### Optional tooling
+
+- Python 3 + `requests` — only to regenerate the model catalog with
+  `Scripts/generate_model_catalog.py`.
+- `iconutil` (macOS) — only to rebuild the app icon from
+  `Scripts/make_app_icon.swift`.
+
+---
+
+## Build and run
+
+1. **Get ONNX Runtime 1.28.0 for macOS arm64** from the
+   [ONNX Runtime releases](https://github.com/microsoft/onnxruntime/releases)
+   and unpack it so `lib/libonnxruntime.1.dylib` exists. The package looks for
+   it in this order:
+   1. `$ORT_HOME/lib`
+   2. `Frameworks/onnxruntime-osx-arm64-1.28.0/lib` next to `Package.swift`
+   3. the shared library folder configured in `Package.swift`
+
+   Example:
+
+   ```bash
+   export ORT_HOME="$HOME/Library/onnxruntime-osx-arm64-1.28.0"
+   ```
+
+2. **Build** (use the full Xcode toolchain if `xcode-select` points at the
+   Command Line Tools):
+
+   ```bash
+   export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
+   swift build -c release
+   cp "$ORT_HOME/lib/libonnxruntime.1.28.0.dylib" .build/release/libonnxruntime.1.dylib
+   ```
+
+3. **Run the CLI** (useful for checks and batch swaps):
+
+   ```bash
+   ./.build/release/DeepLiveCamNative --smoke
+   ./.build/release/DeepLiveCamNative --catalog
+   ./.build/release/DeepLiveCamNative --swap source.png target.png out.png
+   ./.build/release/DeepLiveCamNative --swap source.png anim.gif out.gif
+   ./.build/release/DeepLiveCamNative --list-models
+   ```
+
+4. **Build the `.app` bundle**:
+
+   ```bash
+   APP="Deep Live Cam v1.0.app"
+   mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources"
+   cp .build/release/DeepLiveCamApp "$APP/Contents/MacOS/DeepLiveCamApp"
+   cp "$ORT_HOME/lib/libonnxruntime.1.28.0.dylib" "$APP/Contents/Frameworks/libonnxruntime.1.dylib"
+   cp Packaging/Info.plist "$APP/Contents/Info.plist"
+   cp Packaging/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+   codesign --force --deep -s - "$APP"
+   ditto "$APP" "$HOME/Applications/$APP"
+   open "$HOME/Applications/$APP"
+   ```
+
+5. **Get models**: open the app, click **Manage models…**, and press
+   **Download required** (or **Download all missing**). You can also point the
+   Model Manager at an existing models folder or an external drive.
+
+---
+
+## Project layout
+
+```
+Package.swift                       SwiftPM package (core lib + CLI + SwiftUI app)
+Sources/CORT/                       Minimal C bridge over the ONNX Runtime C API
+Sources/DeepLiveCamCore/
+  ORT/                              OrtSession (CoreML EP), OnnxWeights (emap reader)
+  Processing/
+    SwapEngine.swift                Detect → align → swap → paste-back → enhance
+    AsyncLiveSwapper.swift          Off-loop live swapping (upstream 2.2)
+    MediaJobs.swift                 Image + video (AVFoundation) pipeline
+    GIFProcessor.swift              Animated GIF decode / swap / encode
+    EngineCache.swift               Warm engine reuse for repeat jobs
+    SwapSettings.swift              Swap options (incl. forehead mask)
+  Models/                           Catalog, ModelStore, ModelSelection, Downloads,
+                                    InstalledModels, ModelCatalogUpdates
+  Vision/                           RetinaFace, FaceAligner, Vision detection
+  Camera/                           AVFoundation camera manager
+  Safety/                           On-device Foundation Model info probe
+Sources/DeepLiveCamNative/main.swift  CLI entry point
+App/DeepLiveCamApp/                 SwiftUI application
+  UI/ContentView.swift              Main window, live / image / video modes
+  UI/ComparisonView.swift           Comparison Matrix + before/after slider
+  UI/ModelManagerView.swift         Model Manager + update check
+  UI/ImageLoading.swift             EXIF-corrected image loading
+  CameraFeed.swift, DeepLiveCamApp.swift
+Packaging/Info.plist, AppIcon.icns  Bundle metadata and app icon
+Scripts/generate_model_catalog.py   Regenerates ModelCatalog.swift from HuggingFace
+Scripts/make_app_icon.swift         Renders the app icon
+LICENSE                             GNU AGPL v3.0
+```
+
+The local `Tests/` folder is excluded from the public repository on purpose
+(no test files are published).
+
+---
+
+## Credits and license
+
+This project is a derivative work of **Deep-Live-Cam** by **hacksider** and
+contributors (https://github.com/hacksider/deep-live-cam), which is licensed
+under the **GNU Affero General Public License v3.0**. In line with that license:
+
+- This project is distributed under the **GNU Affero General Public License
+  v3.0** — see [`LICENSE`](LICENSE). The full upstream license text is kept
+  verbatim.
+- Credit for the original design, Python implementation, model pipeline
+  (`face_swapper.py`, `face_enhancer*.py`, `face_analyser.py`, model downloader,
+  UI concept, and the model catalog) belongs to the Deep-Live-Cam authors and
+  contributors.
+- The native macOS port adds its own Swift/SwiftUI implementation, upstream
+  2.2 feature parity (forehead mask, async live swap, enhancer and download
+  fixes), GIF support, the Comparison Matrix, model update checks, and engine
+  caching.
+
+Third-party credits:
+
+- **ONNX Runtime** — © Microsoft Corporation, MIT License.
+- **InsightFace** (`buffalo_l`, `inswapper_128`, ArcFace) — © DeepInsight,
+  MIT License / InsightFace model terms.
+- **GFPGAN** — TencentARC, Apache-2.0 / NVIDIA Source Code License as noted
+  upstream.
+- **GPEN**, **Real-ESRGAN**, **4x-UltraSharp**, **RESwapper**, **HyperSwap**,
+  **SimSwap**, **InStyleSwapper** and other catalog models — credit to their
+  original authors; the app only downloads and runs the files published in the
+  upstream HuggingFace repository.
+- **Apple frameworks** — Vision, AVFoundation, CoreML, CoreImage, SwiftUI.
+
+If you believe credit is missing or a license term is not met, please open an
+issue so it can be corrected.
+
+---
+
+## Support
+
+If this project is useful to you, you can support development:
+
+☕ **[Buy Me a Coffee — buymeacoffee.com/einnovoeg](https://buymeacoffee.com/einnovoeg)**

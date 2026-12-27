@@ -1,0 +1,235 @@
+import AVFoundation
+import CoreGraphics
+import CoreImage
+import DeepLiveCamCore
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+// MARK: - Image job (cf. core.start image-to-image branch)
+
+@available(macOS 15, *)
+public func processImageJob(targetURL: URL, outputURL: URL,
+                            sourceEmbedding: [Float], engine: SwapEngine) throws {
+    guard let src = CGImageSourceCreateWithURL(targetURL as CFURL, nil),
+          let cg = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+        throw SwapEngineError.missing("target image")
+    }
+    try processImageJob(targetImage: cg, outputURL: outputURL,
+                        sourceEmbedding: sourceEmbedding, engine: engine)
+}
+
+/// Image job from already-oriented pixels (EXIF baked by the caller).
+@available(macOS 15, *)
+public func processImageJob(targetImage cg: CGImage, outputURL: URL,
+                            sourceEmbedding: [Float], engine: SwapEngine) throws {
+    let out = try engine.process(cg, sourceEmbedding: sourceEmbedding)
+    try writePNG(out, to: outputURL)
+}
+
+/// Write a CGImage to `url` as PNG.
+@available(macOS 15, *)
+public func writePNG(_ image: CGImage, to url: URL) throws {
+    guard let dest = CGImageDestinationCreateWithURL(
+        url as CFURL, UTType.png.identifier as CFString, 1, nil) else {
+        throw SwapEngine.SwapError.inference("Couldn't create output file.")
+    }
+    CGImageDestinationAddImage(dest, image, nil)
+    guard CGImageDestinationFinalize(dest) else {
+        throw SwapEngine.SwapError.inference("Couldn't write output image.")
+    }
+}
+
+// MARK: - Video job (cf. core.start image-to-video branch, AVFoundation pipes)
+
+/// Decodes with `AVAssetReader`, swaps every frame with `SwapEngine`, encodes
+/// with `AVAssetWriter` (H.264/HEVC), then muxes the original audio back when
+/// `keepAudio` is set — the native equivalent of the ffmpeg pipe pipeline.
+@available(macOS 15, *)
+public final class VideoProcessor: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _cancelled = false
+    public init() {}
+    public var isCancelled: Bool { lock.withLock { _cancelled } }
+    public func cancel() { lock.withLock { _cancelled = true } }
+
+    private let ciContext = CIContext(options: [.cacheIntermediates: false])
+
+    public func process(input: URL, output silentURL: URL,
+                        sourceEmbedding: [Float], engine: SwapEngine,
+                        settings: SwapSettings,
+                        onProgress: @Sendable @escaping (Double) -> Void) async throws -> URL {
+        let asset = AVAsset(url: input)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw SwapEngine.SwapError.inference("No video track found.")
+        }
+        let natural = try await track.load(.naturalSize)
+        let transform = try await track.load(.preferredTransform)
+        let oriented = natural.applying(transform)
+        let width = Int(abs(oriented.width)), height = Int(abs(oriented.height))
+        let fps: Float
+        if settings.keepFPS {
+            fps = try await track.load(.nominalFrameRate)
+        } else {
+            fps = 30
+        }
+        let duration = try await asset.load(.duration)
+        let total = max(1, Int(duration.seconds * Double(fps == 0 ? 30 : fps)))
+        AppLog.line("video: \(width)x\(height) transform identity=\(transform.isIdentity)")
+
+        let reader = try AVAssetReader(asset: asset)
+        let readerOutput = AVAssetReaderTrackOutput(
+            track: track,
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        readerOutput.alwaysCopiesSampleData = false
+        guard reader.canAdd(readerOutput) else {
+            throw SwapEngine.SwapError.inference("Couldn't set up video decoding.")
+        }
+        reader.add(readerOutput)
+
+        try? FileManager.default.removeItem(at: silentURL)
+        let writer = try AVAssetWriter(outputURL: silentURL, fileType: .mp4)
+        let codec: AVVideoCodecType = settings.useHEVC ? .hevc : .h264
+        let videoSettings: [String: Any] = [
+            AVVideoCodecKey: codec,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: Int(settings.videoBitrateMbps * 1_000_000),
+                AVVideoExpectedSourceFrameRateKey: Int(fps == 0 ? 30 : fps),
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel as String,
+            ],
+        ]
+        let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+        writerInput.expectsMediaDataInRealTime = false
+        // Frames are pre-oriented below, so the writer needs no transform.
+        writerInput.transform = .identity
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: writerInput,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: width,
+                kCVPixelBufferHeightKey as String: height,
+            ])
+        guard writer.canAdd(writerInput) else {
+            throw SwapEngine.SwapError.inference("Couldn't set up video encoding.")
+        }
+        writer.add(writerInput)
+
+        guard reader.startReading() else {
+            throw SwapEngine.SwapError.inference("Couldn't start reading video.")
+        }
+        guard writer.startWriting() else {
+            throw SwapEngine.SwapError.inference("Couldn't start writing video.")
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        var frames = 0
+        var failed: (any Error)?
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+            var resumed = false
+            let finish: (Result<Void, any Error>) -> Void = { result in
+                guard !resumed else { return }
+                resumed = true
+                switch result {
+                case .success: cont.resume()
+                case .failure(let e): cont.resume(throwing: e)
+                }
+            }
+            writerInput.requestMediaDataWhenReady(on: DispatchQueue(label: "dlc.encode")) {
+                while writerInput.isReadyForMoreMediaData {
+                    if self.isCancelled { break }
+                    guard let sample = readerOutput.copyNextSampleBuffer() else { break }
+                guard let srcBuffer = CMSampleBufferGetImageBuffer(sample) else { continue }
+                let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                // Apply the track's preferred transform so detection/swap run
+                // on display-oriented pixels (phone video is often stored
+                // rotated with metadata, which the reader does NOT apply).
+                var ciImage = CIImage(cvPixelBuffer: srcBuffer)
+                if !transform.isIdentity {
+                    ciImage = ciImage.transformed(by: transform)
+                    let e = ciImage.extent
+                    ciImage = ciImage.transformed(
+                        by: CGAffineTransform(translationX: -e.origin.x, y: -e.origin.y))
+                }
+                    guard let cg = self.ciContext.createCGImage(ciImage, from: ciImage.extent) else { continue }
+                    let swapped: CGImage
+                    do {
+                        swapped = try engine.process(cg, sourceEmbedding: sourceEmbedding)
+                    } catch {
+                        failed = error
+                        break
+                    }
+                    var dstBuffer: CVPixelBuffer?
+                    guard let pool = adaptor.pixelBufferPool,
+                          CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dstBuffer) == kCVReturnSuccess,
+                          let dst = dstBuffer else { continue }
+                    self.ciContext.render(CIImage(cgImage: swapped), to: dst)
+                    adaptor.append(dst, withPresentationTime: pts)
+                    frames += 1
+                    if frames % 5 == 0 {
+                        onProgress(min(0.99, Double(frames) / Double(total)))
+                    }
+                }
+                if self.isCancelled {
+                    finish(.failure(CancellationError()))
+                } else if let failed {
+                    finish(.failure(failed))
+                } else {
+                    finish(.success(()))
+                }
+            }
+        }
+        if isCancelled {
+            reader.cancelReading()
+            writer.cancelWriting()
+            throw CancellationError()
+        }
+        writerInput.markAsFinished()
+        await writer.finishWriting()
+        guard writer.status == .completed else {
+            throw SwapEngine.SwapError.inference("Encoding failed: \(writer.error?.localizedDescription ?? "?")")
+        }
+        onProgress(1.0)
+
+        if settings.keepAudio,
+           !(try await asset.loadTracks(withMediaType: .audio)).isEmpty {
+            return try await muxAudio(original: input, silentVideo: silentURL)
+        }
+        return silentURL
+    }
+
+    /// Merge original audio with the swapped silent video (cf. restore_audio).
+    private func muxAudio(original: URL, silentVideo: URL) async throws -> URL {
+        let final = silentVideo.deletingLastPathComponent()
+            .appendingPathComponent(silentVideo.deletingPathExtension().lastPathComponent + "-audio.mp4")
+        try? FileManager.default.removeItem(at: final)
+        let composition = AVMutableComposition()
+        let videoAsset = AVAsset(url: silentVideo)
+        let audioAsset = AVAsset(url: original)
+        guard let vTrack = try await videoAsset.loadTracks(withMediaType: .video).first,
+              let aTrack = try await audioAsset.loadTracks(withMediaType: .audio).first,
+              let vComp = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
+              let aComp = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+            return silentVideo // fall back to silent output
+        }
+        let vRange = try await videoAsset.load(.duration)
+        try vComp.insertTimeRange(CMTimeRange(start: .zero, duration: vRange), of: vTrack, at: .zero)
+        let aRange = try await audioAsset.load(.duration)
+        let use = CMTimeMinimum(vRange, aRange)
+        try aComp.insertTimeRange(CMTimeRange(start: .zero, duration: use), of: aTrack, at: .zero)
+        guard let session = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
+            return silentVideo
+        }
+        session.outputURL = final
+        session.outputFileType = .mp4
+        await session.export()
+        return session.status == .completed ? final : silentVideo
+    }
+}
+
+private extension NSLock {
+    func withLock<T>(_ body: () -> T) -> T {
+        lock(); defer { unlock() }; return body()
+    }
+}

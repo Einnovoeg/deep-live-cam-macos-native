@@ -1,0 +1,905 @@
+import DeepLiveCamCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// Shared engine cache used by image/GIF jobs and live mode.
+@available(macOS 15, *)
+extension EngineCache {
+    static let shared = EngineCache()
+}
+
+/// Liquid-Glass panel: native `glassEffect` on macOS 26+, material fallback below.
+@available(macOS 15, *)
+extension View {
+    @ViewBuilder func glassPanel(cornerRadius: CGFloat = 14) -> some View {
+        if #available(macOS 26, *) {
+            self.glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius))
+        } else {
+            self.background(.thinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius))
+        }
+    }
+}
+
+@available(macOS 15, *)
+enum TargetMode: String, CaseIterable, Identifiable {
+    case live, image, video
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .live: return "Camera"
+        case .image: return "Image"
+        case .video: return "Video"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .live: return "video"
+        case .image: return "photo"
+        case .video: return "film"
+        }
+    }
+}
+
+@available(macOS 15, *)
+enum SwapJobError: LocalizedError {
+    case noModels
+    public var errorDescription: String? {
+        "Swap models not found — see Models."
+    }
+}
+@available(macOS 15, *)
+struct ModeButton: View {
+    let mode: TargetMode
+    @Binding var current: TargetMode
+
+    var body: some View {
+        Button {
+            current = mode
+        } label: {
+            Label(mode.title, systemImage: mode.icon)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(
+                    mode == current ? Color.accentColor.opacity(0.22) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .controlSize(.regular)
+        .help("Switch to \(mode.title) mode.")
+    }
+}
+@available(macOS 15, *)
+enum JobState: Equatable {
+    case idle
+    case working(progress: Double, label: String)
+    case done(message: String)
+    case failed(message: String)
+}
+
+/// Main window — same capabilities as the Python app: source face, live camera,
+/// image and video targets, enhancement + video options, model management.
+@available(macOS 15, *)
+struct ContentView: View {
+    /// Opens the Model Manager as soon as the window appears (`--models`).
+    var openModelManagerAtLaunch = false
+
+    @State private var feed = CameraFeed()
+    @State private var settings = SwapSettingsViewModel()
+    @State private var mode: TargetMode = .live
+
+    @State private var sourceURL: URL?
+    @State private var sourceImage: NSImage?
+    @State private var sourceCropImage: NSImage?
+    @State private var sourceCG: CGImage?
+    @State private var sourceFaceCount = 0
+    @State private var sourceStatus = "No source face selected."
+
+    @State private var targetURL: URL?
+    @State private var targetImage: NSImage?
+    @State private var resultImage: NSImage?
+    @State private var outputURL: URL?
+
+    @State private var job: JobState = .idle
+    @State private var jobTask: Task<Void, Never>?
+    @State private var videoProcessor: VideoProcessor?
+    /// Time-remaining estimate for the running job (see `ProgressETA`).
+    @State private var eta = ProgressETA()
+    @State private var etaText: String?
+
+    @State private var modelStatus = ""
+    @State private var missingCount = 0
+    @State private var showModelManager = false
+    @State private var enhancerPick = ModelSelection.enhancerModel ?? ""
+    @State private var enhancerOptions: [CatalogEntry] = []
+    @State private var swapperPick = ModelSelection.swapModel ?? ""
+    @State private var swapperOptions: [CatalogEntry] = []
+    @State private var showComparison = false
+    /// Background worker for async live mode (upstream 2.2 AsyncLiveSwapper).
+    @State private var asyncSwapper: AsyncLiveSwapper?
+
+    var body: some View {
+        NavigationSplitView {
+            Form {
+                Section("Mode") {
+                    HStack(spacing: 8) {
+                        ModeButton(mode: .live, current: $mode)
+                        ModeButton(mode: .image, current: $mode)
+                        ModeButton(mode: .video, current: $mode)
+                    }
+                    .disabled(isWorking)
+                }
+                Section("Source face") {
+                    HStack(spacing: 12) {
+                        sourceThumbnail
+                        if let crop = sourceCropImage {
+                            VStack(spacing: 2) {
+                                Image(nsImage: crop)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fill)
+                                    .frame(width: 56, height: 56)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                                Text("in use")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 8) {
+                                Button("Choose source face…", action: chooseSourceFace)
+                                if sourceImage != nil {
+                                    Button("Remove") {
+                                        setSource(nil, nil, nil, 0, "No source face selected.")
+                                    }
+                                }
+                            }
+                            Text(sourceStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Section("Enhancement") {
+                    Picker("Enhancer", selection: $enhancerPick) {
+                        Text("None").tag("")
+                        ForEach(enhancerOptions, id: \.id) { entry in
+                            Text(entry.name).tag(entry.name)
+                        }
+                    }
+                    .onChange(of: enhancerPick) { _, value in
+                        ModelSelection.enhancerModel = value.isEmpty ? nil : value
+                    }
+                    .help("Choose which installed face-enhancement model sharpens the swapped face.")
+                    Text("Install more enhancers from the Model Manager.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                Section("Options") {
+                    Toggle("Process every face", isOn: $settings.manyFaces)
+                        .help("Swap every detected face instead of only the largest one.")
+                    Toggle("Mouth mask", isOn: $settings.mouthMask)
+                        .help("Keep the target's original mouth region for natural mouth movement.")
+                    Slider(value: Binding(get: { settings.opacity }, set: { settings.opacity = $0 }),
+                           in: 0...1) { Text("Opacity") }
+                        .help("Blend the swapped face with the original. 1.0 is fully swapped.")
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack {
+                            Text("Forehead (keep original)")
+                            Spacer()
+                            Text("\(Int(settings.foreheadPercent))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $settings.foreheadPercent, in: 0...100, step: 1)
+                            .help("Move right to keep more of the original hairline and forehead. "
+                                  + "0% swaps the full forehead, 100% fades in at the eyebrows.")
+                    }
+                    if mode == .live {
+                        Toggle("Async live swap", isOn: $settings.liveAsyncSwap)
+                            .help("Run the swap model off the camera loop so the preview "
+                                  + "stays responsive on slower hardware.")
+                    }
+                }
+                if mode == .video {
+                    Section("Video") {
+                        Toggle("Keep audio", isOn: $settings.keepAudio)
+                        Toggle("Keep frame rate", isOn: $settings.keepFPS)
+                        Picker("Format", selection: $settings.useHEVC) {
+                            Text("H.264").tag(false)
+                            Text("HEVC").tag(true)
+                        }
+                        Slider(value: $settings.videoBitrateMbps, in: 4...30, step: 1) {
+                            Text("Quality")
+                        }
+                        Text("\(Int(settings.videoBitrateMbps)) Mbps")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Section("Models") {
+                    Text(modelStatus).font(.caption).foregroundStyle(.secondary)
+                    Picker("Swapper", selection: $swapperPick) {
+                        Text("Auto (best installed)").tag("")
+                        ForEach(swapperOptions, id: \.id) { entry in
+                            Text(entry.name).tag(entry.name)
+                        }
+                    }
+                    .onChange(of: swapperPick) { _, value in
+                        ModelSelection.swapModel = value.isEmpty ? nil : value
+                    }
+                    .help("Choose which installed face-swap model the pipeline uses.")
+                    Text("Swap: \(ModelSelection.swapModel ?? "auto") · "
+                         + "Enhancer: \(ModelSelection.enhancerModel ?? "none")")
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                    HStack(spacing: 8) {
+                        Button("Manage models…") { showModelManager = true }
+                            .help("Open the Model Manager to download, remove, and pick models.")
+                        if missingCount > 0 {
+                            Button("\(missingCount) required missing")
+                                { showModelManager = true }
+                                .help("Some required models are missing. Open the Model Manager to download them.")
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle("Deep Live Cam")
+            .navigationSplitViewColumnWidth(min: 300, ideal: 340, max: 400)
+        } detail: {
+            VStack(spacing: 12) {
+                previewArea
+                jobStatusView
+                actionBar
+            }
+            .padding(16)
+        }
+        .onAppear {
+            AppLog.line("launch: \(InstalledModels.summary())")
+            refreshModels()
+            if openModelManagerAtLaunch { showModelManager = true }
+        }
+        .onChange(of: mode) { _, _ in resetTarget() }
+        .sheet(isPresented: $showModelManager, onDismiss: refreshModels) {
+            ModelManagerView()
+        }
+        .sheet(isPresented: $showComparison) {
+            if let targetImage, let sourceCG,
+               let targetCG = bakedCGImage(from: targetImage) {
+                ComparisonView(viewModel: ComparisonViewModel(
+                    sourceCG: sourceCG, targetCG: targetCG, originalImage: targetImage,
+                    settings: settings.snapshot,
+                    availableModels: swapperOptions.map(\.name)))
+            } else {
+                Text("Choose a source face and a target image first.")
+                    .padding(24)
+            }
+        }
+    }
+
+    /// Animated GIF for the preview when the target or result is a GIF.
+    private var previewGIFURL: URL? {
+        if resultImage != nil {
+            guard let outputURL,
+                  outputURL.pathExtension.lowercased() == "gif" else { return nil }
+            return outputURL
+        }
+        guard let targetURL,
+              targetURL.pathExtension.lowercased() == "gif" else { return nil }
+        return targetURL
+    }
+
+    // MARK: - Preview
+
+    @ViewBuilder
+    private var previewArea: some View {
+        switch mode {
+        case .live:
+            CameraPreview(frame: feed.frame, faces: feed.faces, cameraOn: feed.running)
+                .frame(minWidth: 480, minHeight: 270)
+                .glassPanel()
+        case .image:
+            if let shown = resultImage ?? targetImage {
+                if let gifURL = previewGIFURL {
+                    AnimatedImage(url: gifURL)
+                        .frame(minWidth: 480, minHeight: 270, maxHeight: 560)
+                        .glassPanel()
+                        .help("Animated GIF preview — if the target is a GIF, frame 1 shows after swapping.")
+                } else {
+                    Image(nsImage: shown)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(minWidth: 480, minHeight: 270, maxHeight: 560)
+                        .glassPanel()
+                }
+            } else {
+                emptyPreview(icon: "photo", text: "Choose a target image to begin.")
+            }
+        case .video:
+            if let url = targetURL {
+                VStack(spacing: 6) {
+                    Image(systemName: "film")
+                        .font(.system(size: 44))
+                        .foregroundStyle(.secondary)
+                    Text(url.lastPathComponent).font(.headline)
+                    if let outputURL, case .done = job {
+                        Text("Saved: \(outputURL.lastPathComponent)")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .frame(minWidth: 480, minHeight: 270)
+                .glassPanel()
+            } else {
+                emptyPreview(icon: "film", text: "Choose a target video to begin.")
+            }
+        }
+    }
+
+    private func emptyPreview(icon: String, text: String) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: icon).font(.system(size: 44)).foregroundStyle(.secondary)
+            Text(text).foregroundStyle(.secondary)
+        }
+        .frame(minWidth: 480, minHeight: 270)
+        .glassPanel()
+    }
+
+    // MARK: - Status + actions
+
+    @ViewBuilder
+    private var jobStatusView: some View {
+        switch job {
+        case .idle:
+            Text(mode == .live ? feed.status : sourceStatus)
+                .font(.caption).foregroundStyle(.secondary)
+        case .working(let progress, let label):
+            ProgressView(value: progress) {
+                HStack(spacing: 10) {
+                    Text(label).font(.caption)
+                    Spacer(minLength: 8)
+                    if let etaText {
+                        Text(etaText)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: 420)
+            }
+            .frame(maxWidth: 420)
+        case .done(let message):
+            Text(message).font(.caption).foregroundStyle(.secondary)
+        case .failed(let message):
+            Text(message).font(.caption).foregroundStyle(.red)
+        }
+    }
+
+    private var isWorking: Bool {
+        if case .working = job { return true }
+        return false
+    }
+
+    @ViewBuilder
+    private var actionBar: some View {
+        HStack(spacing: 10) {
+            switch mode {
+            case .live:
+                Button(feed.running ? "Stop" : "Start Live") {
+                    feed.running ? stopLive() : startLive()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(sourceCG == nil && !feed.running)
+            case .image:
+                Button("Choose target image…", action: chooseTargetImage)
+                    .disabled(isWorking)
+                    .help("Pick a target photo or animated GIF.")
+                if targetURL != nil, sourceURL != nil {
+                    Button {
+                        swapSourceAndTarget()
+                    } label: {
+                        Label("Swap source & target", systemImage: "arrow.left.arrow.right")
+                    }
+                    .help("Exchange the source face and the target image.")
+                    .disabled(isWorking)
+                }
+                if targetURL != nil {
+                    Button("Remove") { resetTarget() }
+                        .disabled(isWorking)
+                        .help("Clear the target image and its result.")
+                }
+                Button("Swap Image") { runImageJob() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(targetURL == nil || sourceCG == nil || isWorking)
+                    .help("Swap the source face onto the target photo or GIF.")
+                Button {
+                    showComparison = true
+                } label: {
+                    Label("Compare models…", systemImage: "square.grid.2x2")
+                }
+                .disabled(targetURL == nil || sourceCG == nil || isWorking)
+                .help("Run this image through several installed models and compare the results in a grid.")
+                if isWorking { Button("Cancel", action: cancelJob).help("Stop the current job.") }
+            case .video:
+                Button("Choose target video…", action: chooseTargetVideo)
+                    .disabled(isWorking)
+                if targetURL != nil {
+                    Button("Remove") { resetTarget() }
+                        .disabled(isWorking)
+                }
+                Button("Swap Video") { runVideoJob() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(targetURL == nil || sourceCG == nil || isWorking)
+                if isWorking { Button("Cancel", action: cancelJob) }
+            }
+            if let outputURL, !isWorking, mode != .live {
+                Button("Show in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([outputURL])
+                }
+            }
+        }
+    }
+
+    private var sourceThumbnail: some View {
+        Group {
+            if let sourceImage {
+                Image(nsImage: sourceImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                Image(systemName: "person.crop.square")
+                    .font(.system(size: 32))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: 72, height: 72)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .glassPanel(cornerRadius: 10)
+    }
+
+    // MARK: - Source
+
+    private func chooseSourceFace() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg, .bmp, .heic]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.message = "Select a source face image"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        loadSourceFace(from: url)
+    }
+
+    private func loadSourceFace(from url: URL) {
+        guard let image = NSImage(contentsOf: url),
+              let cg = bakedCGImage(from: image) else {
+            setSource(nil, nil, nil, 0, "Couldn't read that file.")
+            return
+        }
+        sourceURL = url
+        AppLog.line("source: \(url.lastPathComponent) baked \(cg.width)x\(cg.height)")
+        // Thumbnail from the same baked pixels the pipeline uses.
+        let thumb = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        let faces: [FaceDetectionService.DetectedFace]
+        do {
+            faces = try FaceDetectionService().detect(in: cg)
+        } catch {
+            setSource(nil, nil, url, 0, "Detection failed.")
+            return
+        }
+        let count = faces.count
+        setSource(thumb, cg, url, count, count == 0
+            ? "No face found — pick another image."
+            : count == 1 ? "1 face detected." : "\(count) faces detected.")
+        // Attribute estimate (genderage model) off the main thread.
+        if let box = faces.max(by: {
+            $0.boundingBox.width * $0.boundingBox.height <
+            $1.boundingBox.width * $1.boundingBox.height
+        })?.boundingBox {
+            Task.detached(priority: .utility) {
+                guard let est = GenderAge.estimate(
+                    cgImage: cg, bbox: box,
+                    insightDir: InstalledModels.insightfaceDir()) else { return }
+                let base = count == 1 ? "1 face detected." : "\(count) faces detected."
+                Task { @MainActor in
+                    // Only apply if the user hasn't picked another source meanwhile.
+                    if self.sourceCG === cg {
+                        self.sourceStatus = "\(base) \(est.label) (est.)"
+                    }
+                }
+            }
+        }
+    }
+
+    private func setSource(_ image: NSImage?, _ cg: CGImage?, _ url: URL?,
+                           _ count: Int, _ status: String) {
+        sourceImage = image
+        sourceCG = cg
+        sourceURL = url
+        sourceCropImage = cg.flatMap { alignedFaceCropImage(from: $0) }
+        sourceFaceCount = count
+        sourceStatus = status
+        resultImage = nil
+        if case .done = job { job = .idle }
+    }
+
+    /// Exchange the source face and the target image: the current target
+    /// becomes the identity, and the current source becomes the picture it is
+    /// swapped onto. Both pixels and file URLs move together, so the output
+    /// name still follows the (new) target file.
+    private func swapSourceAndTarget() {
+        guard mode == .image,
+              let newSourceURL = targetURL,
+              let newSourceImage = targetImage,
+              let newSourceCG = bakedCGImage(from: newSourceImage),
+              let oldSourceURL = sourceURL,
+              let oldSourceImage = sourceImage,
+              let oldSourceCG = sourceCG else { return }
+        // Target <- the face that was in use.
+        targetURL = oldSourceURL
+        targetImage = oldSourceImage
+        resultImage = nil
+        outputURL = nil
+        job = .idle
+        // Source <- the picture that was the target (re-detects + re-crops).
+        loadSourceFace(from: newSourceURL)
+        AppLog.line("swap source & target: source=\(newSourceURL.lastPathComponent) "
+            + "target=\(oldSourceURL.lastPathComponent) "
+            + "(new target \(oldSourceCG.width)x\(oldSourceCG.height), "
+            + "new source \(newSourceCG.width)x\(newSourceCG.height))")
+    }
+
+    // MARK: - Target (image / video file)
+
+    private func chooseTargetImage() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg, .bmp, .heic, .gif]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.message = "Select a target image"
+        guard panel.runModal() == .OK, let url = panel.url,
+              let image = NSImage(contentsOf: url),
+              let cg = bakedCGImage(from: image) else { return }
+        targetURL = url
+        targetImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        resultImage = nil
+        job = .idle
+    }
+
+    // MARK: - Job progress
+
+    /// Advance the progress bar and its remaining-time estimate together.
+    private func report(_ fraction: Double, _ label: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        eta.update(fraction: fraction, at: now)
+        etaText = eta.label(at: now)
+        job = .working(progress: fraction, label: label)
+    }
+
+    private func resetJobProgress() {
+        eta = ProgressETA()
+        etaText = nil
+    }
+
+    private func chooseTargetVideo() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.mpeg4Movie, .movie, .video]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.message = "Select a target video"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        targetURL = url
+        job = .idle
+    }
+
+    private func resetTarget() {
+        targetURL = nil
+        targetImage = nil
+        resultImage = nil
+        outputURL = nil
+        job = .idle
+        if mode != .live, feed.running { feed.stop() }
+    }
+
+    private func swappedOutputURL(for target: URL, extension ext: String) -> URL {
+        target.deletingPathExtension()
+            .appendingPathExtension("swapped")
+            .appendingPathExtension(ext)
+    }
+
+    // MARK: - Engine
+
+    nonisolated private func makeEngine(settings snap: SwapSettings) -> SwapEngine? {
+        guard let dir = InstalledModels.modelsDir() else { return nil }
+        // Reuse warm ONNX/CoreML sessions for repeat jobs with the same
+        // model and options (building an engine takes several seconds).
+        return EngineCache.shared.engine(modelsDir: dir,
+                                         insightDir: InstalledModels.insightfaceDir(),
+                                         settings: snap)
+    }
+
+    // MARK: - Live
+
+    private func startLive() {
+        guard let sourceCG else { return }
+        let snap = settings.snapshot
+        feed.status = "Loading models…"
+        AppLog.line("live: starting")
+        // Session creation compiles CoreML graphs — keep it off the main thread.
+        Task.detached(priority: .userInitiated) {
+            guard let engine = self.makeEngine(settings: snap),
+                  let embedding = try? engine.sourceEmbedding(from: sourceCG) else {
+                AppLog.line("live: engine/embedding failed — preview only")
+                Task { @MainActor in
+                    self.feed.status = "Couldn't load swap models — preview only."
+                    self.feed.processFrame = nil
+                    self.feed.start()
+                }
+                return
+            }
+            let emb = embedding
+            let label = engine.backendSummary
+            AppLog.line("live: swapping (\(label)) async=\(snap.liveAsyncSwap)")
+            if snap.liveAsyncSwap {
+                // Upstream 2.2 async path: the camera loop only submits frames
+                // and shows the newest completed swap, so preview stays smooth.
+                let async = AsyncLiveSwapper(engine: engine, sourceEmbedding: emb)
+                Task { @MainActor in
+                    self.asyncSwapper?.close()
+                    self.asyncSwapper = async
+                    self.feed.processFrame = { [async] frame in
+                        async.submit(frame)
+                        return async.latest() ?? frame
+                    }
+                    self.feed.status = "Live — async swapping (\(label))"
+                    self.feed.start()
+                }
+            } else {
+                Task { @MainActor in
+                    self.asyncSwapper?.close()
+                    self.asyncSwapper = nil
+                    self.feed.processFrame = { [engine] frame in
+                        (try? engine.process(frame, sourceEmbedding: emb)) ?? frame
+                    }
+                    self.feed.status = "Live — swapping (\(label))"
+                    self.feed.start()
+                }
+            }
+        }
+    }
+
+    private func stopLive() {
+        asyncSwapper?.close()
+        asyncSwapper = nil
+        feed.processFrame = nil
+        feed.stop()
+    }
+
+    // MARK: - Image / video jobs
+
+    private func runImageJob() {
+        guard let targetURL else { return }
+        if GIFProcessor.isGIF(targetURL) {
+            runGIFJob(targetURL: targetURL)
+            return
+        }
+        // Re-bake through NSImage so EXIF orientation matches the preview.
+        guard let targetNS = NSImage(contentsOf: targetURL),
+              let targetCG = bakedCGImage(from: targetNS),
+              let sourceCG else { return }
+        let snap = settings.snapshot
+        let outURL = swappedOutputURL(for: targetURL, extension: "png")
+        resetJobProgress()
+        report(0.05, "Loading models…")
+        AppLog.line("image job: target=\(targetURL.lastPathComponent) baked \(targetCG.width)x\(targetCG.height)")
+        // Detached: session creation compiles CoreML graphs and must stay
+        // off the main thread. UI updates hop back via MainActor.
+        jobTask = Task.detached(priority: .userInitiated) {
+            do {
+                guard let engine = self.makeEngine(settings: snap) else {
+                    AppLog.line("image job: no engine (models missing?)")
+                    throw SwapJobError.noModels
+                }
+                await MainActor.run { self.report(0.25, "Reading source face…") }
+                let embedding = try engine.sourceEmbedding(from: sourceCG)
+                await MainActor.run { self.report(0.45, "Swapping face…") }
+                var output = try engine.process(targetCG, sourceEmbedding: embedding)
+                // Optional whole-image upscale (image output only).
+                if let upscaled = try? engine.upscale(output) { output = upscaled }
+                await MainActor.run { self.report(0.9, "Writing \(outURL.lastPathComponent)…") }
+                try writePNG(output, to: outURL)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    self.outputURL = outURL
+                    self.resultImage = NSImage(contentsOf: outURL)
+                    self.resetJobProgress()
+                    self.job = .done(message: "Saved \(outURL.lastPathComponent)")
+                }
+                AppLog.line("image job: done \(outURL.lastPathComponent)")
+            } catch is CancellationError {
+                await MainActor.run { self.resetJobProgress(); self.job = .idle }
+            } catch {
+                AppLog.line("image job FAILED: \(error.localizedDescription)")
+                await MainActor.run {
+                    self.resetJobProgress()
+                    self.job = .failed(message: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func runVideoJob() {
+        guard let targetURL, let sourceCG else { return }
+        let snap = settings.snapshot
+        let processor = VideoProcessor()
+        videoProcessor = processor
+        let silentURL = swappedOutputURL(for: targetURL, extension: "mp4")
+        resetJobProgress()
+        report(0, "Loading models…")
+        AppLog.line("video job: target=\(targetURL.lastPathComponent)")
+        jobTask = Task.detached(priority: .userInitiated) {
+            do {
+                guard let engine = self.makeEngine(settings: snap) else {
+                    AppLog.line("video job: no engine (models missing?)")
+                    throw SwapJobError.noModels
+                }
+                let embedding = try engine.sourceEmbedding(from: sourceCG)
+                let snap = engine.settings
+                let final = try await processor.process(
+                    input: targetURL, output: silentURL,
+                    sourceEmbedding: embedding, engine: engine, settings: snap
+                ) { fraction in
+                    Task { @MainActor in
+                        if case .working = self.job {
+                            self.report(fraction, "Swapping video… \(Int(fraction * 100))%")
+                        }
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    self.outputURL = final
+                    self.resetJobProgress()
+                    self.job = .done(message: "Saved \(final.lastPathComponent)")
+                }
+                AppLog.line("video job: done \(final.lastPathComponent)")
+            } catch is CancellationError {
+                await MainActor.run { self.resetJobProgress(); self.job = .idle }
+            } catch {
+                AppLog.line("video job FAILED: \(error.localizedDescription)")
+                await MainActor.run {
+                    self.resetJobProgress()
+                    self.job = .failed(message: error.localizedDescription)
+                }
+            }
+            await MainActor.run { self.videoProcessor = nil }
+        }
+    }
+
+    /// Animated GIF job: swap every frame and write `<name>.swapped.gif`.
+    private func runGIFJob(targetURL: URL) {
+        guard let sourceCG else { return }
+        let snap = settings.snapshot
+        resetJobProgress()
+        report(0.02, "Loading models…")
+        AppLog.line("gif job: target=\(targetURL.lastPathComponent)")
+        jobTask = Task.detached(priority: .userInitiated) {
+            do {
+                guard let engine = self.makeEngine(settings: snap) else {
+                    throw SwapJobError.noModels
+                }
+                await MainActor.run { self.report(0.08, "Reading source face…") }
+                let embedding = try engine.sourceEmbedding(from: sourceCG)
+                let outURL = try GIFProcessor.process(
+                    targetURL: targetURL, sourceEmbedding: embedding, engine: engine
+                ) { fraction in
+                    Task { @MainActor in
+                        if case .working = self.job {
+                            self.report(0.1 + fraction * 0.85,
+                                        "Swapping GIF frames… \(Int(fraction * 100))%")
+                        }
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    self.outputURL = outURL
+                    self.resultImage = NSImage(contentsOf: outURL)
+                    self.resetJobProgress()
+                    self.job = .done(message: "Saved \(outURL.lastPathComponent)")
+                }
+                AppLog.line("gif job: done \(outURL.lastPathComponent)")
+            } catch is CancellationError {
+                await MainActor.run { self.resetJobProgress(); self.job = .idle }
+            } catch {
+                AppLog.line("gif job FAILED: \(error.localizedDescription)")
+                await MainActor.run {
+                    self.resetJobProgress()
+                    self.job = .failed(message: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func cancelJob() {
+        videoProcessor?.cancel()
+        jobTask?.cancel()
+        jobTask = nil
+        resetJobProgress()
+        job = .idle
+    }
+
+    // MARK: - Models
+
+    private func refreshModels() {
+        modelStatus = InstalledModels.summary()
+        missingCount = InstalledModels.missingRequired().count
+        enhancerPick = ModelSelection.enhancerModel ?? ""
+        enhancerOptions = InstalledModels.status()
+            .filter { $0.installed && $0.entry.category == .enhancer && $0.entry.isRunnable }
+            .map(\.entry)
+        swapperPick = ModelSelection.swapModel ?? ""
+        swapperOptions = InstalledModels.status()
+            .filter { $0.installed && $0.entry.category == .swap && $0.entry.isRunnable }
+            .map(\.entry)
+    }
+}
+
+/// NSImageView wrapper so animated GIFs actually animate in SwiftUI previews.
+@available(macOS 15, *)
+struct AnimatedImage: NSViewRepresentable {
+    let url: URL
+
+    final class Coordinator {
+        var loadedURL: URL?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSImageView {
+        let view = NSImageView()
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.animates = true
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        return view
+    }
+
+    func updateNSView(_ view: NSImageView, context: Context) {
+        if context.coordinator.loadedURL != url {
+            view.image = NSImage(contentsOf: url)
+            view.animates = true
+            context.coordinator.loadedURL = url
+        }
+    }
+}
+
+@available(macOS 15, *)
+@Observable
+final class SwapSettingsViewModel {
+    var opacity: Float = 1.0
+    var manyFaces = false
+    var mouthMask = false
+    var poissonBlend = false
+    var enhancerGFPGAN = false
+    var enhancerGPEN = false
+    var enhancerGPEN256 = false
+    /// 0 = full forehead swap; 100 = keep the original hairline/forehead.
+    /// Maps to `forehead_height = (100 - percent) / 100` like upstream 2.2.
+    var foreheadPercent: Double = 0
+    var liveAsyncSwap = false
+    var keepAudio = true
+    var keepFPS = true
+    var useHEVC = false
+    var videoBitrateMbps = 12.0
+
+    var snapshot: SwapSettings {
+        // Persisted picks from the Model Manager win over the legacy toggles.
+        ModelSelection.apply(to: SwapSettings(
+            opacity: opacity, manyFaces: manyFaces, mouthMask: mouthMask,
+            poissonBlend: poissonBlend,
+            enhancerGFPGAN: enhancerGFPGAN, enhancerGPEN: enhancerGPEN,
+            enhancerGPEN256: enhancerGPEN256,
+            foreheadHeight: Float(1 - foreheadPercent / 100),
+            liveAsyncSwap: liveAsyncSwap,
+            keepAudio: keepAudio, keepFPS: keepFPS,
+            useHEVC: useHEVC, videoBitrateMbps: videoBitrateMbps))
+    }
+}

@@ -1,0 +1,36 @@
+# Build artifacts
+.build/
+DerivedData/
+*.xcarchive
+*.app/
+
+# Not published: local agent notes, session logs, and test files
+AGENTS.md
+sessions*.md
+SESSION*.md
+Tests/
+
+# Local-only material
+.freebuff/
+.tmp/
+ios-port/
+Frameworks/
+
+# macOS and editors
+.DS_Store
+._*
+*.swp
+*~
+.vscode/
+.idea/
+
+# Python tooling
+__pycache__/
+*.pyc
+venv/
+.env
+.env.*
+
+# Logs and downloads
+*.log
+*.part

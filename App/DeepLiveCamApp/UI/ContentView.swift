@@ -113,6 +113,8 @@ struct ContentView: View {
     @State private var enhancerOptions: [CatalogEntry] = []
     @State private var swapperPick = ModelSelection.swapModel ?? ""
     @State private var swapperOptions: [CatalogEntry] = []
+    /// Companion files (e.g. CSCS ArcFace + adapter) missing for the picked swapper.
+    @State private var missingCompanions: [CatalogEntry] = []
     @State private var showComparison = false
     /// Background worker for async live mode (upstream 2.2 AsyncLiveSwapper).
     @State private var asyncSwapper: AsyncLiveSwapper?
@@ -223,8 +225,22 @@ struct ContentView: View {
                     }
                     .onChange(of: swapperPick) { _, value in
                         ModelSelection.swapModel = value.isEmpty ? nil : value
+                        missingCompanions = value.isEmpty
+                            ? [] : InstalledModels.missingCompanions(for: value)
                     }
                     .help("Choose which installed face-swap model the pipeline uses.")
+                    if !missingCompanions.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption2).foregroundStyle(.orange)
+                            Text("Also needs: \(missingCompanions.map(\.name).joined(separator: ", "))")
+                                .font(.caption2).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button("Install") { showModelManager = true }
+                                .controlSize(.small)
+                                .help("Open the Model Manager to download the missing companion files.")
+                        }
+                    }
                     Text("Swap: \(ModelSelection.swapModel ?? "auto") · "
                          + "Enhancer: \(ModelSelection.enhancerModel ?? "none")")
                         .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
@@ -839,6 +855,8 @@ struct ContentView: View {
         swapperOptions = InstalledModels.status()
             .filter { $0.installed && $0.entry.category == .swap && $0.entry.isRunnable }
             .map(\.entry)
+        missingCompanions = swapperPick.isEmpty
+            ? [] : InstalledModels.missingCompanions(for: swapperPick)
     }
 }
 

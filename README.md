@@ -24,6 +24,11 @@ there is no Python runtime inside the app bundle.
   count preserved.
 - **Video mode** — swap every frame of a video with AVFoundation, keeping the
   original audio and frame rate; H.264 or HEVC output.
+- **CSCS 256 swapper (three files as one)** — pick `cscs_256.onnx` in the
+  swapper list. The app automatically runs its two companion files,
+  `cscs_arcface_model.onnx` and `cscs_id_adapter.onnx`, to build the CSCS
+  identity embedding (CSCS ArcFace + identity adapter). The Model Manager
+  shows when a companion file is missing and offers to install it.
 - **Comparison Matrix (image mode)** — pick several installed face-swap models,
   process the target image with each one, and view all results in a grid. Click
   any tile to compare the original image with that model's result using a
@@ -233,6 +238,12 @@ Third-party credits:
   **SimSwap**, **InStyleSwapper** and other catalog models — credit to their
   original authors; the app only downloads and runs the files published in the
   upstream HuggingFace repository.
+- **CSCS 256** — «Identity-Preserving Face Swapping via Dual Surrogate
+  Generative Models» by Huang et al., ACM TOG 2024 (official code:
+  https://github.com/ICTMCG/CSCS). The `cscs_256.onnx`,
+  `cscs_arcface_model.onnx` and `cscs_id_adapter.onnx` files are run as
+  published in the upstream HuggingFace repository. The CSCS authors state
+  academic / non-commercial research use only.
 - **Apple frameworks** — Vision, AVFoundation, CoreML, CoreImage, SwiftUI.
 
 If you believe credit is missing or a license term is not met, please open an

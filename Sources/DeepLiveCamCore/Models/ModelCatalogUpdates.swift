@@ -94,7 +94,12 @@ public enum ModelCatalogUpdates {
         let lower = name.lowercased()
         let category: ModelCategory
         let support: ModelSupport
-        if lower.contains("inswapper") || lower.contains("reswapper")
+        // CSCS companion files live with face analysis; only cscs_256 is a
+        // swapper listed in the swapper picker.
+        if lower.contains("cscs_id_adapter") || lower.contains("cscs_arcface") {
+            category = .analysis
+            support = .supported
+        } else if lower.contains("inswapper") || lower.contains("reswapper")
             || lower.contains("hyperswap") || lower.contains("simswap")
             || lower.contains("cscs") || lower.contains("instyleswapper")
             || lower.contains("faceswap") {

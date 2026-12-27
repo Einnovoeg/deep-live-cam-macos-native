@@ -53,8 +53,8 @@ DESCRIPTIONS = {
     "InStyleSwapper256_Version_B.fp16.onnx": "InStyleSwapper 256px fp16 (B) - stylised identity swap.",
     "InStyleSwapper256_Version_C.fp16.onnx": "InStyleSwapper 256px fp16 (C) - stylised identity swap.",
     "simswap_512_unoff.onnx": "SimSwap 512px (unofficial ONNX port) - alternative swapper architecture.",
-    "cscs_256.onnx": "CSCS 256px swapper (pairs with the CSCS identity adapter).",
-    "cscs_id_adapter.onnx": "CSCS identity adapter used together with cscs_256.",
+    "cscs_256.onnx": "CSCS 256px swapper (Huang et al., ACM TOG 2024). Uses cscs_arcface_model.onnx and cscs_id_adapter.onnx automatically.",
+    "cscs_id_adapter.onnx": "CSCS identity adapter - adds a residual to the CSCS ArcFace embedding. Companion file for cscs_256, not a standalone swapper.",
     "GPEN-BFR-256.onnx": "GPEN-BFR face enhancer at 256px - fast.",
     "GPEN-BFR-512.onnx": "GPEN-BFR face enhancer at 512px - more detail, slower.",
     "gfpgan-1024.onnx": "GFPGAN face enhancer (1024 generator from 512px crops) - the Python default.",
@@ -67,7 +67,7 @@ DESCRIPTIONS = {
     "buffalo_l/buffalo_l/2d106det.onnx": "106-point face landmark model (buffalo_l pack).",
     "buffalo_l/buffalo_l/1k3d68.onnx": "3D 68-point landmark model (buffalo_l pack).",
     "buffalo_l/buffalo_l/genderage.onnx": "Gender + age estimator (buffalo_l pack).",
-    "cscs_arcface_model.onnx": "CSCS ArcFace identity backbone.",
+    "cscs_arcface_model.onnx": "CSCS ArcFace identity model - companion file used with cscs_256 and cscs_id_adapter.",
     "ghost_arcface_backbone.onnx": "GHOST ArcFace identity backbone.",
     "simswap_arcface_model.onnx": "SimSwap ArcFace identity backbone.",
     "modnet_photographic_portrait_matting.onnx": "MODNet photographic portrait matting (background removal).",
@@ -113,13 +113,13 @@ def fmt(path: str) -> str:
 def category(path: str, name: str) -> str:
     if path.startswith("buffalo_l/"):
         return "analysis"
-    if re.search(r"(inswapper|reswapper|hyperswap|InStyleSwapper|simswap_512|cscs_256|cscs_id_adapter)", name):
+    if re.search(r"(inswapper|reswapper|hyperswap|InStyleSwapper|simswap_512|cscs_256)", name):
         return "swap"
     if re.search(r"(GFPGAN|gfpgan|GPEN)", name):
         return "enhancer"
     if re.search(r"(ESRGAN|UltraSharp)", name):
         return "upscaler"
-    if re.search(r"(arcface|ArcFace)", name):
+    if re.search(r"(arcface|ArcFace|cscs_id_adapter)", name):
         return "analysis"
     if re.search(r"(matting|xseg|segformer)", name):
         return "matting"
@@ -134,6 +134,9 @@ def support(path: str, cat: str, kind: str) -> str:
     if cat in ("swap", "enhancer", "upscaler"):
         return "supported"
     if path.startswith("buffalo_l/"):
+        return "supported"
+    # CSCS companion files are run by the app when cscs_256 is selected.
+    if path in ("cscs_arcface_model.onnx", "cscs_id_adapter.onnx"):
         return "supported"
     return "downloadOnly"
 

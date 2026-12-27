@@ -211,6 +211,19 @@ final class ModelManagerViewModel {
         download(ModelCatalog.requiredModels)
     }
 
+    /// Companion files a swapper needs (CSCS: ArcFace model + identity adapter)
+    /// that are not installed yet.
+    func missingCompanions(for entry: CatalogEntry) -> [CatalogEntry] {
+        InstalledModels.missingCompanions(for: entry.name)
+    }
+
+    /// Download the missing companion files for a swapper entry.
+    func downloadCompanions(for entry: CatalogEntry) {
+        let missing = missingCompanions(for: entry)
+        guard !missing.isEmpty else { return }
+        download(missing)
+    }
+
     func cancel() {
         task?.cancel()
         task = nil
@@ -549,6 +562,31 @@ struct ModelManagerView: View {
                 Text(status.entry.summary)
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                // Swappers that need extra files (CSCS needs its own ArcFace
+                // model and identity adapter) show their dependency state here.
+                if !InstalledModels.companionEntries(for: status.entry.name).isEmpty {
+                    let missing = model.missingCompanions(for: status.entry)
+                    HStack(spacing: 6) {
+                        Image(systemName: missing.isEmpty
+                              ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(missing.isEmpty ? Color.green : Color.orange)
+                        Text(missing.isEmpty
+                             ? "Companion files installed"
+                             : "Also needs: \(missing.map(\.name).joined(separator: ", "))")
+                            .font(.caption2).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !missing.isEmpty {
+                            Button("Install companion files") {
+                                model.downloadCompanions(for: status.entry)
+                            }
+                            .controlSize(.small)
+                            .disabled(model.busy)
+                            .help("Download the CSCS ArcFace model and identity adapter "
+                                  + "that cscs_256 needs to run.")
+                        }
+                    }
+                }
             }
             Spacer(minLength: 8)
             VStack(alignment: .trailing, spacing: 1) {

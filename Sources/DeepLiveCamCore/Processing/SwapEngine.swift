@@ -60,7 +60,13 @@ public final class SwapEngine: @unchecked Sendable {
     /// ArcFace embedding into the latent the swapper was trained on. Nil for
     /// models that take a raw embedding.
     private let embeddingMap: OnnxWeights.Matrix?
-    private let arcface: OrtSession
+    /// CSCS family (cscs_256.onnx): uses FFHQ alignment, [-1,1] tensor values,
+    /// its own ArcFace model and an identity adapter instead of the shared
+    /// InsightFace ArcFace/emap path.
+    private let isCSCS: Bool
+    private let arcface: OrtSession?
+    private let cscsArcface: OrtSession?
+    private let cscsAdapter: OrtSession?
     public let arcBackend: Backend
     private var enhancerSessions: [String: OrtSession] = [:]
     public let settings: SwapSettings
@@ -111,6 +117,8 @@ public final class SwapEngine: @unchecked Sendable {
             throw SwapError.modelMissing(settings.swapModel ?? "inswapper_128.onnx")
         }
         swapModelName = swapPath.lastPathComponent
+        let cscs = swapPath.lastPathComponent.lowercased().contains("cscs")
+        isCSCS = cscs
         let preferCoreML = swapPath.lastPathComponent.contains("coreml")
         let swapPair = try Self.openSession(path: swapPath.path, preferCoreML: preferCoreML)
         swap = swapPair.0
@@ -133,18 +141,43 @@ public final class SwapEngine: @unchecked Sendable {
         swapOutputCount = output.shape.allSatisfy { $0 > 0 }
             ? Int(output.elementCount) : 3 * outSize * outSize
 
-        embeddingMap = OnnxWeights.embeddingMap(at: swapPath)
+        // CSCS does not use InsightFace's embedding map; its identity
+        // embedding is the sum of its own ArcFace output and the adapter.
+        embeddingMap = cscs ? nil : OnnxWeights.embeddingMap(at: swapPath)
 
-        let arcPath = insightDir.appendingPathComponent("w600k_r50.onnx").path
-        guard fm.fileExists(atPath: arcPath) else {
-            throw SwapError.modelMissing("w600k_r50.onnx")
+        if cscs {
+            // CSCS needs two companion files next to the swapper: its own
+            // ArcFace identity model and the identity adapter.
+            let companions = ["cscs_arcface_model.onnx", "cscs_id_adapter.onnx"]
+            for file in companions
+                where !fm.fileExists(atPath: modelsDir.appendingPathComponent(file).path) {
+                throw SwapError.modelMissing(file)
+            }
+            let arcPair = try Self.openSession(
+                path: modelsDir.appendingPathComponent("cscs_arcface_model.onnx").path,
+                preferCoreML: true)
+            let adapterPair = try Self.openSession(
+                path: modelsDir.appendingPathComponent("cscs_id_adapter.onnx").path,
+                preferCoreML: true)
+            cscsArcface = arcPair.0
+            cscsAdapter = adapterPair.0
+            arcface = nil
+            arcBackend = arcPair.1
+        } else {
+            cscsArcface = nil
+            cscsAdapter = nil
+            let arcPath = insightDir.appendingPathComponent("w600k_r50.onnx").path
+            guard fm.fileExists(atPath: arcPath) else {
+                throw SwapError.modelMissing("w600k_r50.onnx")
+            }
+            let arcPair = try Self.openSession(path: arcPath, preferCoreML: true)
+            arcface = arcPair.0
+            arcBackend = arcPair.1
         }
-        let arcPair = try Self.openSession(path: arcPath, preferCoreML: true)
-        arcface = arcPair.0
-        arcBackend = arcPair.1
 
         AppLog.line("engine init: swap=\(swapModelName) [\(swapBackend.rawValue)] "
             + "size=\(swapSize) \(info.summary) arcface=[\(arcBackend.rawValue)] "
+            + "cscs=\(cscs) "
             + "emap=\(embeddingMap.map { "\($0.rows)x\($0.columns)" } ?? "none")")
     }
 
@@ -263,6 +296,28 @@ public final class SwapEngine: @unchecked Sendable {
             via = "vision"
         }
         AppLog.line("sourceEmbedding via \(via) (\(image.width)x\(image.height))")
+        if isCSCS {
+            // CSCS pipeline (VisoMaster `recognize_cscs` / CSCS reference):
+            // FFHQ 5-point alignment, 112x112 [-1,1] crop, run the CSCS
+            // ArcFace model and the identity adapter, L2-normalise each and
+            // add them. The sum is fed directly to cscs_256 (no emap).
+            guard let arc = cscsArcface, let adapter = cscsAdapter else {
+                throw SwapError.modelMissing("cscs_arcface_model.onnx")
+            }
+            guard let m = FaceAligner.alignTransform(fivePoints: kps,
+                                                     template: .gfpgan, size: 112) else {
+                throw SwapError.noLandmarks
+            }
+            let blob = Self.sampleAligned(rgb: rgb, matrix: m, size: 112).map { $0 / 255 * 2 - 1 }
+            let arcRaw = try Self.runCscsIdentity(arc, blob: blob)
+            let adapterRaw = try Self.runCscsIdentity(adapter, blob: blob)
+            let a = Self.l2Normalized(arcRaw), b = Self.l2Normalized(adapterRaw)
+            guard a.count == b.count, !a.isEmpty else {
+                throw SwapError.inference("CSCS identity size mismatch.")
+            }
+            return zip(a, b).map(+)
+        }
+        guard let arcface else { throw SwapError.modelMissing("w600k_r50.onnx") }
         guard let m = FaceAligner.alignTransform(fivePoints: kps, size: 112) else {
             throw SwapError.noLandmarks
         }
@@ -273,6 +328,23 @@ public final class SwapEngine: @unchecked Sendable {
         let norm = sqrt(out.reduce(0) { $0 + $1 * $1 })
         guard norm > 0 else { throw SwapError.inference("Empty face embedding.") }
         return out.map { $0 / norm } // normed_embedding parity with InsightFace
+    }
+
+    /// Run one CSCS identity model (ArcFace or adapter) on a 112x112 [-1,1]
+    /// crop. Tensor names come from the model's signature (`input` → `output`).
+    private static func runCscsIdentity(_ session: OrtSession, blob: [Float]) throws -> [Float] {
+        let info = try session.ioInfo()
+        guard let input = info.imageInput, let output = info.primaryOutput else {
+            throw SwapError.incompatibleModel("CSCS identity model has no image input/output.")
+        }
+        return try session.run(input0: input.name, data: blob, shape: [1, 3, 112, 112],
+                               outputName: output.name, outputCount: 512)
+    }
+
+    private static func l2Normalized(_ v: [Float]) -> [Float] {
+        let norm = sqrt(v.reduce(0) { $0 + $1 * $1 })
+        guard norm > 0, norm.isFinite else { return v }
+        return v.map { $0 / norm }
     }
 
     // MARK: - Frame swap (cf. process_frame)
@@ -348,23 +420,30 @@ public final class SwapEngine: @unchecked Sendable {
         AppLog.line("process via \(via): swapping \(jobs.count) face(s)")
         let n = swapSize
         let outN = swapOutputSize
+        // Swapper family alignment: CSCS uses the FFHQ template (same as the
+        // source crop), inswapper and the others use ArcFace.
+        let template: FaceAligner.FaceTemplate = isCSCS ? .gfpgan : .arcface
         for job in jobs {
-            guard let m = FaceAligner.alignTransform(fivePoints: job.kps, size: CGFloat(n)) else { continue }
+            guard let m = FaceAligner.alignTransform(fivePoints: job.kps,
+                                                     template: template, size: CGFloat(n)) else { continue }
             let crop = Self.sampleAligned(rgb: rgb, matrix: m, size: n)
             let fake: [Float]
             do {
                 // Inputs/outputs (and the crop size) come from the model's own
-                // signature; inswapper is target+source -> output, all in [0,1].
-                let raw = try swap.run(input0: swapImageInput, data: crop.map({ $0 / 255 }),
+                // signature. Inswapper takes [0,1] and returns [0,1]; CSCS
+                // takes [-1,1] and returns [-1,1] (CSCS reference + VisoMaster).
+                let inputBlob = isCSCS ? crop.map({ $0 / 255 * 2 - 1 }) : crop.map({ $0 / 255 })
+                let raw = try swap.run(input0: swapImageInput, data: inputBlob,
                                        shape: [1, 3, Int64(n), Int64(n)],
                                        input1: (swapEmbeddingInput, latent,
                                                 [1, Int64(swapEmbeddingDim)]),
                                        outputName: swapOutputName, outputCount: swapOutputCount)
-                fake = raw.map { $0 * 255 }
+                fake = isCSCS ? raw.map { ($0 * 0.5 + 0.5) * 255 } : raw.map { $0 * 255 }
             } catch {
                 throw SwapError.inference(error.localizedDescription)
             }
             guard let mOut = FaceAligner.alignTransform(fivePoints: job.kps,
+                                                        template: template,
                                                         size: CGFloat(outN)) else { continue }
             Self.pasteBack(target: &rgb.pixels, width: rgb.width, height: rgb.height,
                            fake: fake, size: outN, matrix: mOut, forehead: job.forehead)

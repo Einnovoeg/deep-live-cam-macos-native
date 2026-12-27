@@ -70,6 +70,29 @@ public enum InstalledModels {
         }
     }
 
+    // MARK: - Swapper companion files
+
+    /// Extra files a swapper needs next to it in the models folder. The CSCS
+    /// 256px swapper needs its own ArcFace identity model and identity adapter
+    /// (both are run automatically when cscs_256 is selected). Other swappers
+    /// return an empty list.
+    public static func companionEntries(for swapperName: String) -> [CatalogEntry] {
+        guard swapperName.lowercased().contains("cscs") else { return [] }
+        return ["cscs_arcface_model.onnx", "cscs_id_adapter.onnx"]
+            .compactMap { ModelCatalog.entry(named: $0) }
+    }
+
+    /// Companion files for `swapperName` that are not installed yet.
+    public static func missingCompanions(for swapperName: String) -> [CatalogEntry] {
+        let modelsRoot = ModelStore.modelsRoot()
+        let insightRoot = ModelStore.insightfaceRoot()
+        return companionEntries(for: swapperName).filter { entry in
+            let url = ModelCatalog.localURL(entry, modelsRoot: modelsRoot,
+                                            insightfaceRoot: insightRoot)
+            return fileBytes(url) <= 0
+        }
+    }
+
     // MARK: - Storage
 
     /// How much disk the models actually occupy, per root, plus what is free

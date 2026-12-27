@@ -142,6 +142,57 @@ private func swapFiles(source: String, target: String, out: String, many: Bool) 
     }
 }
 
+/// Upscale one image with the selected upscaler (tiled CPU pipeline, same as
+/// the app's Image job). Prints progress every 10%.
+private final class UpscalePrinter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastStep = -1
+    func update(_ fraction: Double) {
+        let step = Int(fraction * 10)
+        lock.lock()
+        let emit = step > lastStep
+        if emit { lastStep = step }
+        lock.unlock()
+        if emit { print("[upscale] \(min(100, step * 10))%") }
+    }
+}
+
+private func upscaleImage(input: String, out: String) {
+    func cg(_ path: String) -> CGImage? {
+        guard let img = NSImage(contentsOfFile: path) else { return nil }
+        var rect = NSRect.zero
+        return img.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+    }
+    guard let inputCG = cg(input) else { print("[upscale] cannot read \(input)"); return }
+    var settings = swapSettings(manyFaces: false)
+    if let up = argValue("--upscaler") { settings.upscalerModel = up }
+    guard let model = settings.upscalerModel, !model.isEmpty else {
+        print("[upscale] no upscaler selected (pass --upscaler <file> or pick one in Model Manager)")
+        return
+    }
+    guard let dir = InstalledModels.modelsDir() else {
+        print("[upscale] models folder not found"); return
+    }
+    do {
+        let engine = try SwapEngine(modelsDir: dir,
+                                    insightDir: InstalledModels.insightfaceDir(),
+                                    settings: settings)
+        print("[upscale] model=\(model)")
+        let start = Date()
+        let printer = UpscalePrinter()
+        let result = try engine.upscale(inputCG) { printer.update($0) }
+        guard let result else {
+            print("[upscale] failed (model incompatible or cancelled)"); return
+        }
+        try writePNG(result, to: URL(fileURLWithPath: out))
+        print(String(format: "[upscale] wrote %@ (%dx%d -> %dx%d) in %.1fs",
+                     out, inputCG.width, inputCG.height,
+                     result.width, result.height, Date().timeIntervalSince(start)))
+    } catch {
+        print("[upscale] error: \(error.localizedDescription)")
+    }
+}
+
 private func landmarkOverlay(image path: String, out: String) {
     guard let img = NSImage(contentsOfFile: path) else { print("[lm] cannot read"); return }
     var rect = NSRect.zero
@@ -598,6 +649,10 @@ if args.contains("--check-foundation") {
     swapFiles(source: CommandLine.arguments[idx + 1],
               target: CommandLine.arguments[idx + 2],
               out: CommandLine.arguments[idx + 3], many: true)
+} else if let idx = CommandLine.arguments.firstIndex(of: "--upscale"),
+          idx + 2 < CommandLine.arguments.count {
+    upscaleImage(input: CommandLine.arguments[idx + 1],
+                 out: CommandLine.arguments[idx + 2])
 } else if let idx = CommandLine.arguments.firstIndex(of: "--landmarks"),
           idx + 2 < CommandLine.arguments.count {
     landmarkOverlay(image: CommandLine.arguments[idx + 1],
@@ -647,6 +702,7 @@ if args.contains("--check-foundation") {
       --swap-many <s> <t> <o>  swap every face in the target
       --landmarks <in> <out> draw Vision boxes + 5 points for inspection
       --swap-video <src> <in> <out> swap a video file (H.264, keeps audio)
+      --upscale <in> <out> [--upscaler <file>]  tile-upscale an image 4x (CPU)
       --debug-swap <src> <tgt> <prefix> save aligned crop + raw model output
       --cosine <imgA> <imgB> embedding cosine: same vs different person check
     SwiftUI app: open App/ in Xcode (full Xcode required, not CLT).

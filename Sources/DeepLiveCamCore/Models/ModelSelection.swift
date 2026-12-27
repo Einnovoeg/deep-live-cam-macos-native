@@ -10,7 +10,14 @@ public enum ModelSelection {
     private static var defaults: UserDefaults { .standard }
 
     public static var swapModel: String? {
-        get { defaults.string(forKey: swapKey) }
+        get {
+            guard let name = defaults.string(forKey: swapKey), !name.isEmpty else { return nil }
+            // Ignore stale/invalid picks: e.g. a CSCS companion file (adapter
+            // or ArcFace model) that was briefly listed as a swapper in 1.0.0.
+            // Only catalog entries in the face-swapper category are valid.
+            guard ModelCatalog.entry(named: name)?.category == .swap else { return nil }
+            return name
+        }
         set { defaults.set(newValue, forKey: swapKey) }
     }
 

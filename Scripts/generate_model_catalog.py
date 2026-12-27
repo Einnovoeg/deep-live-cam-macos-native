@@ -46,9 +46,9 @@ DESCRIPTIONS = {
     "inswapper_128_fp16.onnx": "Half-precision inswapper - about half the size, faster on CPU.",
     "reswapper_128.onnx": "Reswapper 128px - sharper ResNet swapper, drop-in for inswapper.",
     "reswapper_256.onnx": "Reswapper 256px - higher-resolution swap, heavier.",
-    "hyperswap_1a_256.onnx": "Hyperswap 256px (variant A) - high-resolution swapper.",
-    "hyperswap_1b_256.onnx": "Hyperswap 256px (variant B) - high-resolution swapper.",
-    "hyperswap_1c_256.onnx": "Hyperswap 256px (variant C) - high-resolution swapper.",
+    "hyperswap_1a_256.onnx": "HyperSwap 256px (variant A) by FaceFusion Labs - high-resolution swapper. Downloaded from the FaceFusion model repo.",
+    "hyperswap_1b_256.onnx": "HyperSwap 256px (variant B) by FaceFusion Labs - high-resolution swapper. Downloaded from the FaceFusion model repo.",
+    "hyperswap_1c_256.onnx": "HyperSwap 256px (variant C) by FaceFusion Labs - high-resolution swapper. Downloaded from the FaceFusion model repo.",
     "InStyleSwapper256_Version_A.fp16.onnx": "InStyleSwapper 256px fp16 (A) - stylised identity swap.",
     "InStyleSwapper256_Version_B.fp16.onnx": "InStyleSwapper 256px fp16 (B) - stylised identity swap.",
     "InStyleSwapper256_Version_C.fp16.onnx": "InStyleSwapper 256px fp16 (C) - stylised identity swap.",
@@ -160,6 +160,18 @@ def build(files: list[dict]) -> list[tuple]:
         kind = fmt(path)
         entries.append((path, name, size, cat, destination(path),
                         support(path, cat, kind), kind, describe(path, name, cat)))
+    # The upstream hacksider repo no longer hosts the HyperSwap files (404).
+    # Keep them in the catalog; ModelCatalog.downloadURL fetches them from the
+    # FaceFusion Labs model repo (facefusion/models-3.3.0) instead.
+    present = {e[1] for e in entries}
+    for name, size in (
+        ("hyperswap_1a_256.onnx", 402742682),
+        ("hyperswap_1b_256.onnx", 402742682),
+        ("hyperswap_1c_256.onnx", 402742682),
+    ):
+        if name not in present:
+            entries.append((name, name, size, "swap", "models", "supported",
+                            "ONNX", DESCRIPTIONS[name]))
     entries.sort(key=lambda e: (CATEGORY_ORDER.index(e[3]), e[1].lower()))
     return entries
 

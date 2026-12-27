@@ -719,8 +719,25 @@ struct ContentView: View {
                 let embedding = try engine.sourceEmbedding(from: sourceCG)
                 await MainActor.run { self.report(0.45, "Swapping face…") }
                 var output = try engine.process(targetCG, sourceEmbedding: embedding)
-                // Optional whole-image upscale (image output only).
-                if let upscaled = try? engine.upscale(output) { output = upscaled }
+                // Optional whole-image upscale (image output only). Runs in
+                // small CPU tiles with progress so the app stays responsive
+                // and Cancel stops between tiles.
+                if let upscaler = snap.upscalerModel, !upscaler.isEmpty {
+                    await MainActor.run { self.report(0.55, "Upscaling image…") }
+                    let upscaled = try engine.upscale(output) { fraction in
+                        Task { @MainActor in
+                            if case .working = self.job {
+                                self.report(0.55 + fraction * 0.3,
+                                            "Upscaling image… \(Int(fraction * 100))%")
+                            }
+                        }
+                    }
+                    if let upscaled {
+                        output = upscaled
+                    } else {
+                        AppLog.line("image job: upscaler \(upscaler) returned no image (kept un-upscaled)")
+                    }
+                }
                 await MainActor.run { self.report(0.9, "Writing \(outURL.lastPathComponent)…") }
                 try writePNG(output, to: outURL)
                 guard !Task.isCancelled else { return }

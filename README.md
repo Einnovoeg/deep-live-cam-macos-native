@@ -29,6 +29,11 @@ there is no Python runtime inside the app bundle.
   `cscs_arcface_model.onnx` and `cscs_id_adapter.onnx`, to build the CSCS
   identity embedding (CSCS ArcFace + identity adapter). The Model Manager
   shows when a companion file is missing and offers to install it.
+- **HyperSwap 256 swappers** — `hyperswap_1a_256.onnx`, `1b` and `1c`
+  (FaceFusion Labs) are first-class swappers. The old download source removed
+  them (HTTP 404), so the app now downloads them from the official FaceFusion
+  model repository (`facefusion/models-3.3.0`). They use the raw normalised
+  ArcFace embedding and [-1,1] image values.
 - **Comparison Matrix (image mode)** — pick several installed face-swap models,
   process the target image with each one, and view all results in a grid. Click
   any tile to compare the original image with that model's result using a
@@ -37,7 +42,11 @@ there is no Python runtime inside the app bundle.
   target's original hairline and forehead (0% = full swap, 100% = fades in at
   the eyebrows).
 - **Enhancement** — optional GFPGAN / GPEN face enhancer and Real-ESRGAN /
-  4x-UltraSharp whole-image upscaler (image output).
+  4x-UltraSharp whole-image upscaler (image output). The upscaler runs in
+  small overlapping fixed-size tiles with progress and Cancel support: fixed
+  input models (Real-ESRGAN-x4plus, 128px tiles) use CoreML, dynamic models
+  (4x-UltraSharp) use the CPU. It stays responsive and does not freeze the
+  app even on large photos.
 - **Model Manager** — browse a catalog of the full
   [`hacksider/deep-live-cam`](https://huggingface.co/hacksider/deep-live-cam/tree/main)
   HuggingFace collection, see installed and on-disk sizes, download or remove
@@ -47,7 +56,9 @@ there is no Python runtime inside the app bundle.
   the current file list, lists new files and upstream size changes, and lets
   you download newly published ONNX models without updating the app.
 - **Main-window model pickers** — choose the face-swap model and face enhancer
-  directly from the sidebar; picks persist across launches.
+  directly from the sidebar; picks persist across launches. A stale saved pick
+  that is not a face-swap model (for example a CSCS companion file) is ignored
+  and the app falls back to the automatic choice.
 - **Draft controls** — many-faces, mouth mask, opacity, sharpness.
 
 ## What does not work yet / needs work
@@ -100,7 +111,8 @@ the items above are very welcome.
 
 | Source | What it provides | License / credit |
 |---|---|---|
-| [`hacksider/deep-live-cam`](https://huggingface.co/hacksider/deep-live-cam/tree/main) on HuggingFace | Face swappers (`inswapper_128`, `inswapper_128_coreml`, reswapper, hyperswap, …), enhancers (GFPGAN, GPEN), upscalers, and the rest of the catalog | See the model repository; credit to the upstream Deep-Live-Cam project |
+| [`hacksider/deep-live-cam`](https://huggingface.co/hacksider/deep-live-cam/tree/main) on HuggingFace | Face swappers (`inswapper_128`, `inswapper_128_coreml`, reswapper, …), enhancers (GFPGAN, GPEN), upscalers, and the rest of the catalog | See the model repository; credit to the upstream Deep-Live-Cam project |
+| [`facefusion/models-3.3.0`](https://huggingface.co/facefusion/models-3.3.0/tree/main) on HuggingFace | HyperSwap swappers (`hyperswap_1a_256.onnx`, `1b`, `1c`) — downloaded from here because the hacksider repo no longer hosts them | FaceFusion Labs, ResearchRAIL license; credit to the FaceFusion authors |
 | [InsightFace](https://github.com/deepinsight/insightface) `buffalo_l` pack | `w600k_r50.onnx` (ArcFace recognition), `det_10g.onnx` (RetinaFace detection) | MIT License — DeepInsight / InsightFace authors |
 | `inswapper_128` (InsightFace) | Face-swap weights, with the InsightFace embedding map | See InsightFace model terms; non-commercial / research use terms apply |
 
@@ -234,10 +246,15 @@ Third-party credits:
   MIT License / InsightFace model terms.
 - **GFPGAN** — TencentARC, Apache-2.0 / NVIDIA Source Code License as noted
   upstream.
-- **GPEN**, **Real-ESRGAN**, **4x-UltraSharp**, **RESwapper**, **HyperSwap**,
+- **GPEN**, **Real-ESRGAN**, **4x-UltraSharp**, **RESwapper**,
   **SimSwap**, **InStyleSwapper** and other catalog models — credit to their
   original authors; the app only downloads and runs the files published in the
-  upstream HuggingFace repository.
+  upstream HuggingFace repositories.
+- **HyperSwap** (`hyperswap_1a_256.onnx`, `hyperswap_1b_256.onnx`,
+  `hyperswap_1c_256.onnx`) — FaceFusion Labs, ResearchRAIL license; downloaded
+  from the official [`facefusion/models-3.3.0`](https://huggingface.co/facefusion/models-3.3.0/tree/main)
+  repository. The app applies FaceFusion's HyperSwap normalisation (raw
+  normalised ArcFace embedding, no emap, [-1,1] image values).
 - **CSCS 256** — «Identity-Preserving Face Swapping via Dual Surrogate
   Generative Models» by Huang et al., ACM TOG 2024 (official code:
   https://github.com/ICTMCG/CSCS). The `cscs_256.onnx`,

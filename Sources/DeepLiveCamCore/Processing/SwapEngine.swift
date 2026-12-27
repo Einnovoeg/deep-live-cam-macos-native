@@ -64,11 +64,19 @@ public final class SwapEngine: @unchecked Sendable {
     /// its own ArcFace model and an identity adapter instead of the shared
     /// InsightFace ArcFace/emap path.
     private let isCSCS: Bool
+    /// HyperSwap family (FaceFusion Labs): 256px swapper that expects the raw
+    /// normalised ArcFace embedding (no emap) and [-1,1] image values, like CSCS.
+    private let isHyperSwap: Bool
+    /// CSCS and HyperSwap both take/return [-1,1] image tensors.
+    private var usesSignedIO: Bool { isCSCS || isHyperSwap }
     private let arcface: OrtSession?
     private let cscsArcface: OrtSession?
     private let cscsAdapter: OrtSession?
     public let arcBackend: Backend
     private var enhancerSessions: [String: OrtSession] = [:]
+    /// Upscalers run on the CPU EP (tiled): dynamic-shape CoreML compilation
+    /// is what made the app freeze when an upscaler was selected.
+    private var upscalerSessions: [String: (session: OrtSession, info: IOInfo)] = [:]
     public let settings: SwapSettings
     private let modelsDir: URL
     private let insightDir: URL
@@ -117,8 +125,11 @@ public final class SwapEngine: @unchecked Sendable {
             throw SwapError.modelMissing(settings.swapModel ?? "inswapper_128.onnx")
         }
         swapModelName = swapPath.lastPathComponent
-        let cscs = swapPath.lastPathComponent.lowercased().contains("cscs")
+        let lowerName = swapPath.lastPathComponent.lowercased()
+        let cscs = lowerName.contains("cscs")
+        let hyper = lowerName.contains("hyperswap")
         isCSCS = cscs
+        isHyperSwap = hyper
         let preferCoreML = swapPath.lastPathComponent.contains("coreml")
         let swapPair = try Self.openSession(path: swapPath.path, preferCoreML: preferCoreML)
         swap = swapPair.0
@@ -143,7 +154,10 @@ public final class SwapEngine: @unchecked Sendable {
 
         // CSCS does not use InsightFace's embedding map; its identity
         // embedding is the sum of its own ArcFace output and the adapter.
-        embeddingMap = cscs ? nil : OnnxWeights.embeddingMap(at: swapPath)
+        // HyperSwap consumes the raw normalised ArcFace embedding directly
+        // (FaceFusion `embedding_norm`), so its 512x512 initializer must not
+        // be applied as an emap either.
+        embeddingMap = (cscs || hyper) ? nil : OnnxWeights.embeddingMap(at: swapPath)
 
         if cscs {
             // CSCS needs two companion files next to the swapper: its own
@@ -177,7 +191,7 @@ public final class SwapEngine: @unchecked Sendable {
 
         AppLog.line("engine init: swap=\(swapModelName) [\(swapBackend.rawValue)] "
             + "size=\(swapSize) \(info.summary) arcface=[\(arcBackend.rawValue)] "
-            + "cscs=\(cscs) "
+            + "cscs=\(cscs) hyperswap=\(hyper) "
             + "emap=\(embeddingMap.map { "\($0.rows)x\($0.columns)" } ?? "none")")
     }
 
@@ -430,15 +444,16 @@ public final class SwapEngine: @unchecked Sendable {
             let fake: [Float]
             do {
                 // Inputs/outputs (and the crop size) come from the model's own
-                // signature. Inswapper takes [0,1] and returns [0,1]; CSCS
-                // takes [-1,1] and returns [-1,1] (CSCS reference + VisoMaster).
-                let inputBlob = isCSCS ? crop.map({ $0 / 255 * 2 - 1 }) : crop.map({ $0 / 255 })
+                // signature. Inswapper takes [0,1] and returns [0,1]; CSCS and
+                // HyperSwap take [-1,1] and return [-1,1] (CSCS reference,
+                // VisoMaster, FaceFusion `hyperswap` normalisation 0.5/0.5).
+                let inputBlob = usesSignedIO ? crop.map({ $0 / 255 * 2 - 1 }) : crop.map({ $0 / 255 })
                 let raw = try swap.run(input0: swapImageInput, data: inputBlob,
                                        shape: [1, 3, Int64(n), Int64(n)],
                                        input1: (swapEmbeddingInput, latent,
                                                 [1, Int64(swapEmbeddingDim)]),
                                        outputName: swapOutputName, outputCount: swapOutputCount)
-                fake = isCSCS ? raw.map { ($0 * 0.5 + 0.5) * 255 } : raw.map { $0 * 255 }
+                fake = usesSignedIO ? raw.map { ($0 * 0.5 + 0.5) * 255 } : raw.map { $0 * 255 }
             } catch {
                 throw SwapError.inference(error.localizedDescription)
             }
@@ -468,40 +483,139 @@ public final class SwapEngine: @unchecked Sendable {
     }
 
     /// Optional whole-image upscale with a Real-ESRGAN / 4x-UltraSharp model.
-    /// Returns nil when no upscaler is selected, the model can't be read, or
-    /// inference fails — callers keep the un-upscaled image. Applied by the
-    /// image job only (it is far too slow for live/video).
-    public func upscale(_ image: CGImage) throws -> CGImage? {
+    /// Returns nil when no upscaler is selected, the model can't be read,
+    /// inference fails, or the job is cancelled — callers keep the un-upscaled
+    /// image. Applied by the image job only (it is far too slow for live/video).
+    ///
+    /// Runs in small, overlapping square tiles on the CPU execution provider.
+    /// The previous one-shot full-image call fed an arbitrary resolution into a
+    /// dynamic CoreML graph and tried to allocate a 4x-sized output tensor in
+    /// one go; on real photos that compiled for a very long time / ran out of
+    /// memory and froze the app. Tiling bounds memory and inference time per
+    /// step, works for fixed-input models (Real-ESRGAN-x4plus expects 128x128),
+    /// and reports progress so the UI can stay responsive and cancellable.
+    public func upscale(_ image: CGImage,
+                        onProgress: (@Sendable (Double) -> Void)? = nil) throws -> CGImage? {
         guard let file = settings.upscalerModel, !file.isEmpty,
-              let session = try? enhancerSession(file: file),
-              let info = try? session.ioInfo(),
-              let input = info.imageInput,
-              let output = info.primaryOutput else { return nil }
+              let loaded = try? upscalerSession(file: file),
+              let input = loaded.info.imageInput,
+              let output = loaded.info.primaryOutput else { return nil }
+        let session = loaded.session
         let rgb = Self.rgbBytes(from: image)
-        let blob = Self.chwNormalized(rgb)
-        let staticCount = output.shape.allSatisfy { $0 > 0 } ? Int(output.elementCount) : 0
-        let outCount = staticCount > 0 ? staticCount : 3 * rgb.width * 4 * rgb.height * 4
-        guard let out = try? session.run(input0: input.name, data: blob,
-                                        shape: [1, 3, Int64(rgb.height), Int64(rgb.width)],
-                                        outputName: output.name,
-                                        outputCount: outCount),
-              out.count == outCount else { return nil }
-        // Infer the scale factor from the produced pixel count.
-        let sourcePixels = rgb.width * rgb.height
-        let scale = Int((Double(outCount) / Double(3 * sourcePixels)).squareRoot().rounded())
-        guard scale >= 2 else { return nil }
-        let ow = rgb.width * scale, oh = rgb.height * scale
-        guard 3 * ow * oh == outCount else { return nil }
-        var px = [UInt8](repeating: 0, count: ow * oh * 3)
-        for c in 0..<3 {
-            for y in 0..<oh {
-                for x in 0..<ow {
-                    let v = out[(c * oh + y) * ow + x]
-                    px[(y * ow + x) * 3 + c] = UInt8(min(255, max(0, v * 255)))
+        let w = rgb.width, h = rgb.height
+        guard w > 0, h > 0 else { return nil }
+
+        // Square tile side: the model's fixed input size when it has one
+        // (128 for Real-ESRGAN-x4plus), otherwise a fixed 128px tile so the
+        // graph shape never changes from tile to tile.
+        let tile = input.spatialSize ?? 128
+        guard tile >= 16 else { return nil }
+        // Output side / scale: read from the model when fixed; otherwise the
+        // installed 4x models (and x2 named variants) are assumed.
+        let guessedScale = file.lowercased().contains("x2") ? 2 : 4
+        let outputSide = output.spatialSize ?? (tile * guessedScale)
+        let scale = outputSide / tile
+        guard scale >= 2, outputSide == tile * scale else { return nil }
+        let outCount = 3 * outputSide * outputSide
+
+        let ow = w * scale, oh = h * scale
+        var dst = [UInt8](repeating: 0, count: ow * oh * 3)
+
+        // Tile origins covering the image; the last tile is shifted back so
+        // every tile is exactly `tile` pixels wide (no padding maths needed).
+        let overlap = min(16, tile / 8)
+        func origins(_ length: Int) -> [Int] {
+            guard length > tile else { return [0] }
+            var list: [Int] = []
+            var p = 0
+            let step = tile - overlap
+            while true {
+                list.append(p)
+                if p + tile >= length { break }
+                p = min(p + step, length - tile)
+            }
+            if list.last != length - tile { list.append(length - tile) }
+            return list
+        }
+        let xs = origins(w), ys = origins(h)
+        let total = max(1, xs.count * ys.count)
+        var done = 0
+        var tileInput = [Float](repeating: 0, count: 3 * tile * tile)
+
+        for ty in ys {
+            for tx in xs {
+                // Respect Cancel: stop between tiles, keep the original image.
+                if withUnsafeCurrentTask(body: { $0?.isCancelled ?? false }) { return nil }
+                // Extract a tile; pixels past the right/bottom edge clamp to
+                // the last pixel of the image.
+                for c in 0..<3 {
+                    for y in 0..<tile {
+                        let sy = min(h - 1, ty + y)
+                        for x in 0..<tile {
+                            let sx = min(w - 1, tx + x)
+                            tileInput[(c * tile + y) * tile + x] =
+                                Float(rgb.pixels[(sy * w + sx) * 3 + c]) / 255
+                        }
+                    }
                 }
+                guard let out = try? session.run(input0: input.name, data: tileInput,
+                                                 shape: [1, 3, Int64(tile), Int64(tile)],
+                                                 outputName: output.name,
+                                                 outputCount: outCount),
+                      out.count == outCount else { return nil }
+                // Splice the tile's core (trim overlap edges) into the 4x image.
+                let xStart = tx + (tx > 0 ? overlap / 2 : 0)
+                let xEnd = min(w, tx + tile - (tx + tile < w ? overlap / 2 : 0))
+                let yStart = ty + (ty > 0 ? overlap / 2 : 0)
+                let yEnd = min(h, ty + tile - (ty + tile < h ? overlap / 2 : 0))
+                for y in yStart..<yEnd {
+                    let oy = y * scale, ly = (y - ty) * scale
+                    for x in xStart..<xEnd {
+                        let ox = x * scale, lx = (x - tx) * scale
+                        for dy in 0..<scale {
+                            let outRow = (ly + dy) * outputSide
+                            let dstRow = (oy + dy) * ow
+                            for dx in 0..<scale {
+                                let si = outRow + lx + dx
+                                let di = (dstRow + ox + dx) * 3
+                                for c in 0..<3 {
+                                    let v = out[c * outputSide * outputSide + si]
+                                    dst[di + c] = UInt8(min(255, max(0, v * 255)))
+                                }
+                            }
+                        }
+                    }
+                }
+                done += 1
+                onProgress?(Double(done) / Double(total))
             }
         }
-        return Self.cgImage(from: RGB(pixels: px, width: ow, height: oh))
+        return Self.cgImage(from: RGB(pixels: dst, width: ow, height: oh))
+    }
+
+    /// Upscaler sessions: models with a fixed input size (Real-ESRGAN-x4plus,
+    /// 128x128) run on the CoreML EP, which is much faster and safe because the
+    /// graph shape is constant (every tile is exactly 128px). Dynamic-shape
+    /// upscalers (4x-UltraSharp) are incompatible with CoreML here and run on
+    /// the CPU EP. Either way, inference happens per fixed-size tile — never
+    /// one huge dynamic full-image CoreML compile (the old freeze).
+    private func upscalerSession(file name: String) throws -> (session: OrtSession, info: IOInfo) {
+        if let cached = upscalerSessions[name] { return cached }
+        let path = modelsDir.appendingPathComponent(name).path
+        guard FileManager.default.fileExists(atPath: path) else {
+            throw SwapError.modelMissing(name)
+        }
+        // Probe on the CPU EP to read the model's input shape, then reopen on
+        // CoreML only when the input is fixed-size (constant tile shape).
+        let probe = try OrtSession(modelPath: path, useCoreML: false)
+        let info = try probe.ioInfo()
+        let fixedShape = info.imageInput?.spatialSize != nil
+        let session = fixedShape
+            ? ((try? OrtSession(modelPath: path, useCoreML: true)) ?? probe)
+            : probe
+        let loaded = (session: session, info: info)
+        upscalerSessions[name] = loaded
+        return loaded
     }
 
     // MARK: - Enhancer (cf. _onnx_enhancer.enhance_face_onnx)

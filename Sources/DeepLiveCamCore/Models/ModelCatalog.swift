@@ -90,6 +90,10 @@ public struct CatalogEntry: Sendable, Identifiable, Hashable {
 public enum ModelCatalog {
     public static let repoID = "hacksider/deep-live-cam"
     public static let repoBase = "https://huggingface.co/hacksider/deep-live-cam/resolve/main/"
+    /// FaceFusion Labs' official model repository. The upstream Deep-Live-Cam
+    /// HuggingFace repo removed the three HyperSwap swapper files, so they are
+    /// fetched from their original publisher instead (same file names/sizes).
+    public static let faceFusionBase = "https://huggingface.co/facefusion/models-3.3.0/resolve/main/"
 
     /// Every file the app offers to download, grouped by category.
     ///
@@ -100,9 +104,9 @@ public enum ModelCatalog {
         // catalog:begin (generated — do not hand-edit)
         CatalogEntry(name: "cscs_256.onnx", remotePath: "cscs_256.onnx", size: 738639216, category: .swap, destination: .models, support: .supported, format: "ONNX", summary: "CSCS 256px swapper (Huang et al., ACM TOG 2024). Uses cscs_arcface_model.onnx and cscs_id_adapter.onnx automatically."),
         CatalogEntry(name: "cscs_id_adapter.onnx", remotePath: "cscs_id_adapter.onnx", size: 262080575, category: .analysis, destination: .models, support: .supported, format: "ONNX", summary: "CSCS identity adapter - adds a residual to the CSCS ArcFace embedding. Companion file for cscs_256, not a standalone swapper."),
-        CatalogEntry(name: "hyperswap_1a_256.onnx", remotePath: "hyperswap_1a_256.onnx", size: 402742682, category: .swap, destination: .models, support: .supported, format: "ONNX", summary: "Hyperswap 256px (variant A) - high-resolution swapper."),
-        CatalogEntry(name: "hyperswap_1b_256.onnx", remotePath: "hyperswap_1b_256.onnx", size: 402742682, category: .swap, destination: .models, support: .supported, format: "ONNX", summary: "Hyperswap 256px (variant B) - high-resolution swapper."),
-        CatalogEntry(name: "hyperswap_1c_256.onnx", remotePath: "hyperswap_1c_256.onnx", size: 402742682, category: .swap, destination: .models, support: .supported, format: "ONNX", summary: "Hyperswap 256px (variant C) - high-resolution swapper."),
+        CatalogEntry(name: "hyperswap_1a_256.onnx", remotePath: "hyperswap_1a_256.onnx", size: 402742682, category: .swap, destination: .models, support: .supported, format: "ONNX", summary: "HyperSwap 256px (variant A) by FaceFusion Labs - high-resolution swapper. Downloaded from the FaceFusion model repo."),
+        CatalogEntry(name: "hyperswap_1b_256.onnx", remotePath: "hyperswap_1b_256.onnx", size: 402742682, category: .swap, destination: .models, support: .supported, format: "ONNX", summary: "HyperSwap 256px (variant B) by FaceFusion Labs - high-resolution swapper. Downloaded from the FaceFusion model repo."),
+        CatalogEntry(name: "hyperswap_1c_256.onnx", remotePath: "hyperswap_1c_256.onnx", size: 402742682, category: .swap, destination: .models, support: .supported, format: "ONNX", summary: "HyperSwap 256px (variant C) by FaceFusion Labs - high-resolution swapper. Downloaded from the FaceFusion model repo."),
         CatalogEntry(name: "InStyleSwapper256_Version_A.fp16.onnx", remotePath: "InStyleSwapper256_Version_A.fp16.onnx", size: 277295431, category: .swap, destination: .models, support: .supported, format: "ONNX", summary: "InStyleSwapper 256px fp16 (A) - stylised identity swap."),
         CatalogEntry(name: "InStyleSwapper256_Version_B.fp16.onnx", remotePath: "InStyleSwapper256_Version_B.fp16.onnx", size: 277295431, category: .swap, destination: .models, support: .supported, format: "ONNX", summary: "InStyleSwapper 256px fp16 (B) - stylised identity swap."),
         CatalogEntry(name: "InStyleSwapper256_Version_C.fp16.onnx", remotePath: "InStyleSwapper256_Version_C.fp16.onnx", size: 277295431, category: .swap, destination: .models, support: .supported, format: "ONNX", summary: "InStyleSwapper 256px fp16 (C) - stylised identity swap."),
@@ -191,7 +195,12 @@ public enum ModelCatalog {
     ]
 
     public static func downloadURL(_ entry: CatalogEntry) -> URL? {
-        URL(string: repoBase + entry.remotePath)
+        // HyperSwap files are no longer hosted in the hacksider repo (404);
+        // download them from FaceFusion Labs where they originate.
+        if entry.name.lowercased().contains("hyperswap") {
+            return URL(string: faceFusionBase + entry.remotePath)
+        }
+        return URL(string: repoBase + entry.remotePath)
     }
 
     /// Final on-disk location for an entry given the current roots.

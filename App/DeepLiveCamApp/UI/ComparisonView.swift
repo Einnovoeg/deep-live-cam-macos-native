@@ -425,7 +425,14 @@ struct ComparisonView: View {
 }
 
 /// Draggable before/after comparison: the original shows on the left of the
-/// divider, the model result on the right. Drag the handle to reveal more.
+/// divider, the model result on the right.
+///
+/// The divider, the round handle and one transparent interaction layer all
+/// sit in the same coordinate space. The interaction layer is on top of the
+/// handle, so pressing the handle (or anywhere on the image) starts a drag
+/// immediately and the split follows the pointer both ways without jumping.
+/// A single tooltip on the container is used instead of `.help` on the moving
+/// handle, because a tooltip view under the pointer can steal mouse events.
 @available(macOS 15, *)
 struct SplitCompareView: View {
     let original: NSImage
@@ -434,41 +441,55 @@ struct SplitCompareView: View {
 
     var body: some View {
         GeometryReader { geo in
-            ZStack(alignment: .leading) {
+            let width = max(1, geo.size.width)
+            let height = max(1, geo.size.height)
+            ZStack(alignment: .topLeading) {
                 Image(nsImage: original)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .frame(width: geo.size.width, height: geo.size.height)
+                    .frame(width: width, height: height)
                 Image(nsImage: result)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
-                    .frame(width: geo.size.width, height: geo.size.height)
+                    .frame(width: width, height: height)
                     .mask(alignment: .leading) {
-                        Rectangle().frame(width: geo.size.width * split)
+                        Rectangle().frame(width: width * split)
                     }
-                // Divider line + grab handle at the split position.
+                // Divider line at the split position.
                 Rectangle()
                     .fill(.white)
-                    .frame(width: 2)
+                    .frame(width: 2, height: height)
                     .shadow(radius: 2)
-                    .offset(x: geo.size.width * split - 1)
+                    .position(x: width * split, y: height / 2)
+                    .allowsHitTesting(false)
+                // Round grab handle, positioned (not offset) so its center is
+                // exactly on the divider. Non-interactive: the layer below
+                // handles the drag, so clicking the circle always works.
                 Circle()
                     .fill(.white)
-                    .frame(width: 28, height: 28)
-                    .overlay(Image(systemName: "arrow.left.and.right")
-                        .font(.caption.weight(.bold)).foregroundStyle(.black))
+                    .frame(width: 30, height: 30)
+                    .overlay(
+                        Image(systemName: "arrow.left.and.right")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.black)
+                    )
                     .shadow(radius: 3)
-                    .offset(x: geo.size.width * split - 14,
-                            y: geo.size.height / 2 - 14)
-                    .help("Drag left or right to compare the original with the model result.")
+                    .position(x: width * split, y: height / 2)
+                    .allowsHitTesting(false)
+                // Full-size transparent drag surface above everything.
+                Color.clear
+                    .frame(width: width, height: height)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                            .onChanged { value in
+                                split = min(1, max(0, value.location.x / width))
+                            }
+                    )
             }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        split = min(1, max(0, value.location.x / max(1, geo.size.width)))
-                    }
-            )
+            .frame(width: width, height: height)
+            .clipShape(RoundedRectangle(cornerRadius: 12))
         }
+        .help("Click or drag left and right to compare the original with the model result.")
     }
 }

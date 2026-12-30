@@ -19,6 +19,17 @@ there is no Python runtime inside the app bundle.
   stays responsive on slower hardware.
 - **Image mode** — swap a source face onto a target photo (PNG, JPEG, BMP,
   HEIC), with one-click *Swap source & target*.
+- **Batch mode** — add several target photos/GIFs at once (*Add images…*) or
+  add every supported image in a folder (*Add folder…*), then press
+  *Swap Images* to run them all with the same source face, swapper, enhancer,
+  and upscaler. Each result is saved beside its target with the same
+  model-tagged name and save counter (for example
+  `photo_swapped_inswapper_128_GFPGANv1.4.png`, then `_2.png` on the next
+  run). The list shows the queue order and the saved count, and *Show in
+  Finder* reveals the saved results. GIF targets use the GIF pipeline (frame
+  by frame; the upscaler applies to still photos). Unreadable files are
+  logged and skipped, and the status line names them, so the rest of the
+  batch finishes.
 - **GIF mode** — choose an animated `.gif` as the target; every frame is swapped
   and written beside the target as `<name>_swapped_<swap-model>[_<enhancer>][_N].gif`
   with the original frame delays and loop count preserved.
@@ -101,6 +112,10 @@ Honest list — help is welcome on any of these:
   reproduced.
 - **Model update check** downloads new `.onnx` files; non-ONNX upstream files
   are listed but not downloadable from the app.
+- **Batch mode limits**: the folder scan is not recursive (subfolders are
+  skipped), it adds every supported image in the folder (including earlier
+  swapped results if they sit in the same folder), batch handles images and
+  GIFs only (not videos), and GIF targets are not upscaled.
 
 **Found a bug or want to fix one of these?** Please open an issue or pull
 request on the GitHub repository. Contributions, bug reports, and help fixing
@@ -166,7 +181,7 @@ download the minimum required set automatically.
    cp "$ORT_HOME/lib/libonnxruntime.1.28.0.dylib" .build/release/libonnxruntime.1.dylib
    ```
 
-3. **Run the CLI** (useful for checks and batch swaps):
+3. **Run the CLI** (useful for checks and scripted single-file swaps):
 
    ```bash
    ./.build/release/DeepLiveCamNative --smoke
@@ -209,6 +224,8 @@ Sources/DeepLiveCamCore/
     MediaJobs.swift                 Image + video (AVFoundation) pipeline
     GIFProcessor.swift              Animated GIF decode / swap / encode
     OutputNaming.swift              Model-tagged, no-overwrite output file names
+    BatchImages.swift               Batch folder scan, queue merging, per-file processing
+    ImageLoading.swift              EXIF-corrected CGImage baking (shared by all image jobs)
     EngineCache.swift               Warm engine reuse for repeat jobs
     SwapSettings.swift              Swap options (incl. forehead mask)
   Models/                           Catalog, ModelStore, ModelSelection, Downloads,
@@ -218,10 +235,10 @@ Sources/DeepLiveCamCore/
   Safety/                           On-device Foundation Model info probe
 Sources/DeepLiveCamNative/main.swift  CLI entry point
 App/DeepLiveCamApp/                 SwiftUI application
-  UI/ContentView.swift              Main window, live / image / video modes
+  UI/ContentView.swift              Main window, live / image / video / batch modes
   UI/ComparisonView.swift           Comparison Matrix + before/after slider
   UI/ModelManagerView.swift         Model Manager + update check
-  UI/ImageLoading.swift             EXIF-corrected image loading
+  UI/ImageLoading.swift             Aligned 128px source face crop preview
   CameraFeed.swift, DeepLiveCamApp.swift
 Packaging/Info.plist, AppIcon.icns  Bundle metadata and app icon
 Scripts/generate_model_catalog.py   Regenerates ModelCatalog.swift from HuggingFace

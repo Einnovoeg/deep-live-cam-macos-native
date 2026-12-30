@@ -22,13 +22,14 @@ extension View {
 
 @available(macOS 15, *)
 enum TargetMode: String, CaseIterable, Identifiable {
-    case live, image, video
+    case live, image, video, batch
     var id: String { rawValue }
     var title: String {
         switch self {
         case .live: return "Camera"
         case .image: return "Image"
         case .video: return "Video"
+        case .batch: return "Batch"
         }
     }
     var icon: String {
@@ -36,6 +37,7 @@ enum TargetMode: String, CaseIterable, Identifiable {
         case .live: return "video"
         case .image: return "photo"
         case .video: return "film"
+        case .batch: return "photo.stack"
         }
     }
 }
@@ -98,6 +100,10 @@ struct ContentView: View {
     @State private var targetImage: NSImage?
     @State private var resultImage: NSImage?
     @State private var outputURL: URL?
+    /// Batch queue: target photos and GIFs picked one by one or from a folder.
+    @State private var batchTargets: [URL] = []
+    /// Files saved by the latest finished batch run (for "Show in Finder").
+    @State private var batchResults: [URL] = []
 
     @State private var job: JobState = .idle
     @State private var jobTask: Task<Void, Never>?
@@ -115,6 +121,12 @@ struct ContentView: View {
     @State private var swapperOptions: [CatalogEntry] = []
     /// Companion files (e.g. CSCS ArcFace + adapter) missing for the picked swapper.
     @State private var missingCompanions: [CatalogEntry] = []
+    /// True after the first model refresh; guards picker writers from
+    /// erasing saved picks before the option lists are filled.
+    @State private var modelsLoaded = false
+    /// Identifies the current batch run so a stale cancelled task cannot
+    /// overwrite the state of a newer run.
+    @State private var batchRunID = UUID()
     @State private var showComparison = false
     /// Background worker for async live mode (upstream 2.2 AsyncLiveSwapper).
     @State private var asyncSwapper: AsyncLiveSwapper?
@@ -123,10 +135,14 @@ struct ContentView: View {
         NavigationSplitView {
             Form {
                 Section("Mode") {
-                    HStack(spacing: 8) {
-                        ModeButton(mode: .live, current: $mode)
-                        ModeButton(mode: .image, current: $mode)
-                        ModeButton(mode: .video, current: $mode)
+                    // Two columns keep all four mode buttons readable in the
+                    // narrow sidebar.
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8),
+                                        GridItem(.flexible(), spacing: 8)],
+                              spacing: 6) {
+                        ForEach(TargetMode.allCases) { item in
+                            ModeButton(mode: item, current: $mode)
+                        }
                     }
                     .disabled(isWorking)
                 }
@@ -148,10 +164,12 @@ struct ContentView: View {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 8) {
                                 Button("Choose source face…", action: chooseSourceFace)
+                                    .help("Pick a photo with the face to swap.")
                                 if sourceImage != nil {
                                     Button("Remove") {
                                         setSource(nil, nil, nil, 0, "No source face selected.")
                                     }
+                                    .help("Clear the source face and its result.")
                                 }
                             }
                             Text(sourceStatus)
@@ -168,6 +186,11 @@ struct ContentView: View {
                         }
                     }
                     .onChange(of: enhancerPick) { _, value in
+                        // Ignore picker writes that arrive before the model
+                        // lists load, so a saved enhancer is not erased on
+                        // launch/re-render. A loaded list can still clear a
+                        // stale pick to None.
+                        guard modelsLoaded else { return }
                         ModelSelection.enhancerModel = value.isEmpty ? nil : value
                     }
                     .help("Choose which installed face-enhancement model sharpens the swapped face.")
@@ -203,14 +226,18 @@ struct ContentView: View {
                 if mode == .video {
                     Section("Video") {
                         Toggle("Keep audio", isOn: $settings.keepAudio)
+                            .help("Keep the target video's original audio in the saved video.")
                         Toggle("Keep frame rate", isOn: $settings.keepFPS)
+                            .help("Use the target video's own frame rate for the saved video.")
                         Picker("Format", selection: $settings.useHEVC) {
                             Text("H.264").tag(false)
                             Text("HEVC").tag(true)
                         }
+                        .help("Choose H.264 for compatibility or HEVC for smaller files.")
                         Slider(value: $settings.videoBitrateMbps, in: 4...30, step: 1) {
                             Text("Quality")
                         }
+                        .help("Set the video bit rate. Higher is better quality and larger files.")
                         Text("\(Int(settings.videoBitrateMbps)) Mbps")
                             .font(.caption).foregroundStyle(.secondary)
                     }
@@ -224,6 +251,9 @@ struct ContentView: View {
                         }
                     }
                     .onChange(of: swapperPick) { _, value in
+                        // Same guard as the enhancer picker: ignore writes
+                        // before the model lists are loaded.
+                        guard modelsLoaded else { return }
                         ModelSelection.swapModel = value.isEmpty ? nil : value
                         missingCompanions = value.isEmpty
                             ? [] : InstalledModels.missingCompanions(for: value)
@@ -290,21 +320,26 @@ struct ContentView: View {
         }
     }
 
-    /// The saved file that the preview currently shows. "Show in Finder" is
-    /// offered only for this file, so it never points at an earlier result.
-    private var shownResultURL: URL? {
-        guard let outputURL, !isWorking else { return nil }
+    /// Saved files that the current preview or status stands for. "Show in
+    /// Finder" is offered only for these files, so it never points at an
+    /// earlier result: choosing a new target or source face clears them.
+    private var shownResultURLs: [URL] {
+        guard !isWorking else { return [] }
         switch mode {
         case .live:
-            return nil
+            return []
         case .image:
-            // The preview shows a result only while `resultImage` is set;
-            // choosing a new target or source face clears it.
-            return resultImage != nil ? outputURL : nil
+            // The preview shows a result only while `resultImage` is set.
+            guard let outputURL, resultImage != nil else { return [] }
+            return [outputURL]
         case .video:
             // The preview shows "Saved: <file>" only when the job is done.
-            if case .done = job { return outputURL }
-            return nil
+            guard let outputURL, case .done = job else { return [] }
+            return [outputURL]
+        case .batch:
+            // The batch list shows the saved count only for a finished batch.
+            guard case .done = job, !batchResults.isEmpty else { return [] }
+            return batchResults
         }
     }
 
@@ -363,7 +398,57 @@ struct ContentView: View {
             } else {
                 emptyPreview(icon: "film", text: "Choose a target video to begin.")
             }
+        case .batch:
+            if batchTargets.isEmpty {
+                emptyPreview(icon: "photo.stack",
+                             text: "Add photos or a folder to begin.")
+            } else {
+                batchPreview
+            }
         }
+    }
+
+    /// Batch preview: the queue of target files in the order they will run.
+    private var batchPreview: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "photo.stack").foregroundStyle(.secondary)
+                Text(batchTargets.count == 1
+                     ? "1 image in the batch"
+                     : "\(batchTargets.count) images in the batch")
+                    .font(.headline)
+                Spacer()
+                if !batchResults.isEmpty, !isWorking {
+                    Text("\(batchResults.count) saved")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(batchTargets.enumerated()), id: \.element) { item in
+                        let url = item.element
+                        HStack(spacing: 6) {
+                            Text("\(item.offset + 1).")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Image(systemName: GIFProcessor.isGIF(url) ? "film" : "photo")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(url.lastPathComponent)
+                                .font(.callout)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 0)
+                        }
+                        .help(url.path)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 480, minHeight: 270, maxHeight: 560, alignment: .topLeading)
+        .glassPanel()
     }
 
     private func emptyPreview(icon: String, text: String) -> some View {
@@ -420,6 +505,8 @@ struct ContentView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
                 .disabled(sourceCG == nil && !feed.running)
+                .help(feed.running ? "Stop the live camera swap."
+                      : "Start the live camera swap with the chosen source face.")
             case .image:
                 Button("Choose target image…", action: chooseTargetImage)
                     .disabled(isWorking)
@@ -454,21 +541,48 @@ struct ContentView: View {
             case .video:
                 Button("Choose target video…", action: chooseTargetVideo)
                     .disabled(isWorking)
+                    .help("Pick a target video file.")
                 if targetURL != nil {
                     Button("Remove") { resetTarget() }
                         .disabled(isWorking)
+                        .help("Clear the target video and its result.")
                 }
                 Button("Swap Video") { runVideoJob() }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                     .disabled(targetURL == nil || sourceCG == nil || isWorking)
-                if isWorking { Button("Cancel", action: cancelJob) }
-            }
-            if let resultURL = shownResultURL {
-                Button("Show in Finder") {
-                    NSWorkspace.shared.activateFileViewerSelecting([resultURL])
+                    .help("Swap the source face onto every frame of the target video.")
+                if isWorking { Button("Cancel", action: cancelJob).help("Stop the current job.") }
+            case .batch:
+                Button("Add images…", action: chooseBatchImages)
+                    .disabled(isWorking)
+                    .help("Pick one or more target photos or GIFs for the batch.")
+                Button("Add folder…", action: chooseBatchFolder)
+                    .disabled(isWorking)
+                    .help("Add every supported image in a folder (not its subfolders).")
+                if !batchTargets.isEmpty {
+                    Button("Clear") { resetTarget() }
+                        .disabled(isWorking)
+                        .help("Remove all targets from the batch.")
                 }
-                .help("Reveal this result in Finder.")
+                Button("Swap Images") { runBatchJob() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(batchTargets.isEmpty || sourceCG == nil || isWorking)
+                    .help("Swap the source face onto every target in the batch "
+                          + "with the current swapper, enhancer, upscaler, and options. "
+                          + "GIF targets are not upscaled.")
+                if isWorking { Button("Cancel", action: cancelJob)
+                    .help("Stop the batch after the current step.") }
+            }
+            let resultURLs = shownResultURLs
+            if !resultURLs.isEmpty {
+                Button("Show in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting(resultURLs)
+                }
+                .help(resultURLs.count > 1
+                      ? "Reveal the saved results in Finder."
+                      : "Reveal this result in Finder.")
             }
         }
     }
@@ -554,6 +668,7 @@ struct ContentView: View {
         sourceStatus = status
         resultImage = nil
         outputURL = nil
+        batchResults = []
         if case .done = job { job = .idle }
     }
 
@@ -635,6 +750,9 @@ struct ContentView: View {
         targetImage = nil
         resultImage = nil
         outputURL = nil
+        batchTargets = []
+        batchResults = []
+        batchRunID = UUID()
         job = .idle
         if mode != .live, feed.running { feed.stop() }
     }
@@ -940,6 +1058,169 @@ struct ContentView: View {
         job = .idle
     }
 
+    // MARK: - Batch image job
+
+    /// Pick several target photos/GIFs at once and add them to the batch.
+    private func chooseBatchImages() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg, .bmp, .heic, .gif]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.message = "Select target images"
+        guard panel.runModal() == .OK else { return }
+        addBatchTargets(panel.urls)
+    }
+
+    /// Add every supported image directly inside a chosen folder.
+    private func chooseBatchFolder() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = false
+        panel.message = "Select a folder of target images"
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        let files = BatchImages.imageFiles(in: folder)
+        guard !files.isEmpty else {
+            batchResults = []
+            job = .failed(message: "No supported images in that folder.")
+            return
+        }
+        addBatchTargets(files)
+    }
+
+    /// Add picked files to the batch queue, keeping the current order and
+    /// skipping files that are already queued. Any earlier batch result is
+    /// dropped so "Show in Finder" never points at an old run.
+    private func addBatchTargets(_ urls: [URL]) {
+        let merged = BatchImages.merge(existing: batchTargets, adding: urls)
+        guard merged.count != batchTargets.count else { return }
+        batchTargets = merged
+        batchResults = []
+        job = .idle
+    }
+
+    /// Swap every queued target with the same source face, swapper, enhancer,
+    /// and upscaler. Each file is saved beside its target with its own
+    /// model-tagged name and save counter. A file that cannot be read or saved
+    /// is logged and skipped; the rest of the batch still runs.
+    private func runBatchJob() {
+        guard let sourceCG, !batchTargets.isEmpty else { return }
+        let targets = batchTargets
+        let snap = settings.snapshot
+        // Identifies this run so a cancelled or stale task cannot overwrite
+        // the state of a newer batch run.
+        let runID = UUID()
+        batchRunID = runID
+        resetJobProgress()
+        report(0, "Loading models…")
+        AppLog.line("batch job: \(targets.count) targets")
+        jobTask = Task.detached(priority: .userInitiated) {
+            var saved: [URL] = []
+            var failedNames: [String] = []
+            var firstFailure: String?
+            do {
+                guard let engine = self.makeEngine(settings: snap) else {
+                    AppLog.line("batch job: no engine (models missing?)")
+                    throw SwapJobError.noModels
+                }
+                await MainActor.run { self.report(0.02, "Reading source face…") }
+                // One embedding for the whole batch: every target uses the
+                // same source face.
+                let embedding = try engine.sourceEmbedding(from: sourceCG)
+                let total = Double(targets.count)
+                for (index, target) in targets.enumerated() {
+                    try Task.checkCancellation()
+                    // Map this file's 0…1 progress onto the batch progress.
+                    let base = Double(index) / total
+                    let span = 1 / total
+                    let prefix = "\(index + 1) of \(targets.count)"
+                    let advance: @Sendable (Double, String) -> Void = { fraction, detail in
+                        Task { @MainActor in
+                            guard self.batchRunID == runID,
+                                  case .working = self.job else { return }
+                            self.report(base + fraction * span,
+                                        "\(prefix): \(detail)")
+                        }
+                    }
+                    do {
+                        // Same pipeline, naming, and counter rules as a
+                        // single image job (see BatchImageProcessor).
+                        let outURL = try await BatchImageProcessor.process(
+                            target: target, engine: engine,
+                            sourceEmbedding: embedding, settings: snap,
+                            onProgress: advance)
+                        saved.append(outURL)
+                        AppLog.line("batch job: saved \(outURL.lastPathComponent) "
+                            + "(\(index + 1)/\(targets.count))")
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        failedNames.append(target.lastPathComponent)
+                        if firstFailure == nil {
+                            firstFailure = "\(target.lastPathComponent) — "
+                                + error.localizedDescription
+                        }
+                        AppLog.line("batch job: FAILED \(target.lastPathComponent): "
+                            + error.localizedDescription)
+                    }
+                }
+                try Task.checkCancellation()
+                let savedCount = saved.count
+                let failedCount = failedNames.count
+                let failure = firstFailure
+                let failedList = failedNames.prefix(3).joined(separator: ", ")
+                    + (failedNames.count > 3 ? ", …" : "")
+                await MainActor.run {
+                    // A newer run (or another mode) owns the UI now.
+                    guard self.batchRunID == runID, self.mode == .batch else { return }
+                    self.batchResults = saved
+                    self.resetJobProgress()
+                    if savedCount == 0 {
+                        self.job = .failed(message: failure
+                            ?? "No files were saved.")
+                    } else if failedCount == 0 {
+                        self.job = .done(message: savedCount == 1
+                            ? "Saved 1 file."
+                            : "Saved \(savedCount) files.")
+                    } else if failedCount == 1, let failure {
+                        self.job = .done(message:
+                            "Saved \(savedCount) of \(targets.count) files. "
+                            + "Failed: \(failure)")
+                    } else {
+                        self.job = .done(message:
+                            "Saved \(savedCount) of \(targets.count) files. "
+                            + "Failed: \(failedList).")
+                    }
+                }
+                AppLog.line("batch job: done saved=\(savedCount) failed=\(failedCount)")
+            } catch is CancellationError {
+                let savedCount = saved.count
+                await MainActor.run {
+                    guard self.batchRunID == runID, self.mode == .batch else { return }
+                    self.batchResults = saved
+                    self.resetJobProgress()
+                    self.job = savedCount == 0 ? .idle : .done(message:
+                        "Stopped. Saved \(savedCount) of \(targets.count) files.")
+                }
+                AppLog.line("batch job: cancelled after \(savedCount) files")
+            } catch {
+                let savedCount = saved.count
+                AppLog.line("batch job FAILED: \(error.localizedDescription)")
+                await MainActor.run {
+                    guard self.batchRunID == runID, self.mode == .batch else { return }
+                    self.batchResults = saved
+                    self.resetJobProgress()
+                    self.job = savedCount == 0
+                        ? .failed(message: error.localizedDescription)
+                        : .done(message: "Saved \(savedCount) of \(targets.count) files. "
+                            + "Stopped: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
     // MARK: - Models
 
     private func refreshModels() {
@@ -955,6 +1236,7 @@ struct ContentView: View {
             .map(\.entry)
         missingCompanions = swapperPick.isEmpty
             ? [] : InstalledModels.missingCompanions(for: swapperPick)
+        modelsLoaded = true
     }
 }
 

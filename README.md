@@ -84,11 +84,16 @@ there is no Python runtime inside the app bundle.
 - **SHA-256 checksum verification** — every download is checked against the
   SHA-256 checksum HuggingFace stores for the file, not only its byte size. A
   bad download is deleted, and the error message says so, so you can download
-  it again. When the Model Manager opens (and when you press *Verify checksums*)
-  it checks installed files in the background: good files show *SHA-256 OK*, and
-  a damaged file shows a clear red message and a *Download again* button. The
-  CLI command `--verify` runs the same check. Files for which HuggingFace stores
-  no checksum fall back to byte-size checking.
+  it again. At app startup the selected catalog swap, enhancer and upscaler
+  files are checked in the background against their SHA-256; if one is
+  missing, empty, damaged or the wrong size, a red warning above the preview
+  shows the clear download-again message, with a button that opens the Model
+  Manager so you can download it again. When the Model Manager opens (and
+  when you press *Verify checksums*) it checks installed files in the
+  background: good files show *SHA-256 OK*, and a damaged file shows a clear
+  red message and a *Download again* button. The CLI command `--verify` runs
+  the same check. Files for which HuggingFace stores no checksum fall back to
+  byte-size checking.
 - **Model updates in the UI** — *Check for model updates* asks HuggingFace for
   the current file list, lists new files and upstream size or SHA-256 checksum
   changes, and lets you download newly published ONNX models (with their

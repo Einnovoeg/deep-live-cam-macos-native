@@ -487,6 +487,9 @@ final class ModelManagerViewModel {
 /// storage-location controls, and pickers for the models the pipeline uses.
 @available(macOS 15, *)
 struct ModelManagerView: View {
+    /// Category shown first; the startup warning opens the category of the
+    /// damaged selected file so its Download again row is visible at once.
+    var initialCategory: ModelCategory = .swap
     @State private var model = ModelManagerViewModel()
     @Environment(\.dismiss) private var dismiss
 
@@ -503,6 +506,7 @@ struct ModelManagerView: View {
         }
         .frame(minWidth: 900, minHeight: 580)
         .onAppear {
+            model.category = initialCategory
             model.refresh()
             model.verifyChecksums()
         }

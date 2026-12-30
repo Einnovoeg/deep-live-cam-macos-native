@@ -128,6 +128,13 @@ struct ContentView: View {
     @State private var swapperOptions: [CatalogEntry] = []
     /// Companion files (e.g. CSCS ArcFace + adapter) missing for the picked swapper.
     @State private var missingCompanions: [CatalogEntry] = []
+    /// Selected swap, enhancer or upscaler files that failed the startup
+    /// size / SHA-256 check. Shown as a red download-again warning.
+    @State private var selectedModelProblems: [SelectedModelProblem] = []
+    /// Token that drops a stale startup check when the selection changes.
+    @State private var selectedModelCheckID = UUID()
+    /// Debounced background task for the selected-model check.
+    @State private var selectedModelCheckTask: Task<Void, Never>?
     /// True after the first model refresh; guards picker writers from
     /// erasing saved picks before the option lists are filled.
     @State private var modelsLoaded = false
@@ -199,6 +206,7 @@ struct ContentView: View {
                         // stale pick to None.
                         guard modelsLoaded else { return }
                         ModelSelection.enhancerModel = value.isEmpty ? nil : value
+                        checkSelectedModels()
                     }
                     .help("Choose which installed face-enhancement model sharpens the swapped face.")
                     Text("Install more enhancers from the Model Manager.")
@@ -251,6 +259,13 @@ struct ContentView: View {
                 }
                 Section("Models") {
                     Text(modelStatus).font(.caption).foregroundStyle(.secondary)
+                    if !selectedModelProblems.isEmpty {
+                        Label("Selected model damaged — download it again.",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                            .help(selectedModelProblems.map(\.text).joined(separator: "\n"))
+                    }
                     Picker("Swapper", selection: $swapperPick) {
                         Text("Auto (best installed)").tag("")
                         ForEach(swapperOptions, id: \.id) { entry in
@@ -264,6 +279,7 @@ struct ContentView: View {
                         ModelSelection.swapModel = value.isEmpty ? nil : value
                         missingCompanions = value.isEmpty
                             ? [] : InstalledModels.missingCompanions(for: value)
+                        checkSelectedModels()
                     }
                     .help("Choose which installed face-swap model the pipeline uses.")
                     if !missingCompanions.isEmpty {
@@ -297,6 +313,7 @@ struct ContentView: View {
             .navigationSplitViewColumnWidth(min: 300, ideal: 340, max: 400)
         } detail: {
             VStack(spacing: 12) {
+                if !selectedModelProblems.isEmpty { selectedModelWarning }
                 previewArea
                 jobStatusView
                 actionBar
@@ -306,6 +323,9 @@ struct ContentView: View {
         .onAppear {
             AppLog.line("launch: \(InstalledModels.summary())")
             refreshModels()
+            // Check the selected swap, enhancer and upscaler against their
+            // SHA-256 at startup, not only when the Model Manager opens.
+            checkSelectedModels()
             if openModelManagerAtLaunch { showModelManager = true }
         }
         .onChange(of: mode) { _, _ in resetTarget() }
@@ -314,8 +334,11 @@ struct ContentView: View {
             // turning the toggle on clears the pick and swaps all faces.
             if all { pickedFaceIndex = nil }
         }
-        .sheet(isPresented: $showModelManager, onDismiss: refreshModels) {
-            ModelManagerView()
+        .sheet(isPresented: $showModelManager, onDismiss: {
+            refreshModels()
+            checkSelectedModels()
+        }) {
+            ModelManagerView(initialCategory: selectedModelManagerCategory)
         }
         .sheet(isPresented: $showComparison) {
             if let targetImage, let sourceCG, let targetURL,
@@ -1363,6 +1386,72 @@ struct ContentView: View {
         missingCompanions = swapperPick.isEmpty
             ? [] : InstalledModels.missingCompanions(for: swapperPick)
         modelsLoaded = true
+    }
+
+    /// Category the Model Manager should open on so the damaged selected
+    /// file's Download again row is visible immediately.
+    private var selectedModelManagerCategory: ModelCategory {
+        selectedModelProblems.first?.role.category ?? .swap
+    }
+
+    /// Red warning above the preview when a selected model file failed the
+    /// startup size / SHA-256 check. It shows the same clear download-again
+    /// text as the Model Manager and opens the manager on that category.
+    private var selectedModelWarning: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.title3)
+                .foregroundStyle(.red)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(selectedModelProblems.count == 1
+                     ? "A selected model file failed its check."
+                     : "\(selectedModelProblems.count) selected model files failed their checks.")
+                    .font(.callout.weight(.semibold))
+                ForEach(selectedModelProblems) { problem in
+                    Text(problem.text)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .lineLimit(nil)
+                        .multilineTextAlignment(.leading)
+                        .textSelection(.enabled)
+                }
+            }
+            Spacer(minLength: 8)
+            Button("Open Model Manager…") { showModelManager = true }
+                .help("Open the Model Manager and click Download again in the red row.")
+        }
+        .padding(10)
+        .frame(maxWidth: 720, alignment: .leading)
+        .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.red.opacity(0.45), lineWidth: 1))
+    }
+
+    /// Hash the selected swap, enhancer and upscaler files off the main
+    /// thread. A 150 ms delay lets back-to-back triggers settle first; the
+    /// token drops any result that belongs to an older selection.
+    private func checkSelectedModels() {
+        selectedModelCheckTask?.cancel()
+        selectedModelProblems = []
+        let token = UUID()
+        selectedModelCheckID = token
+        selectedModelCheckTask = Task.detached(priority: .utility) {
+            try? await Task.sleep(for: .milliseconds(150))
+            if Task.isCancelled { return }
+            let result = ModelIntegrity.checkSelectedModels()
+            if Task.isCancelled { return }
+            await MainActor.run {
+                guard self.selectedModelCheckID == token else { return }
+                self.selectedModelProblems = result.problems
+                if let summary = result.summary {
+                    AppLog.line("selected model check: "
+                        + summary.replacingOccurrences(of: "\n", with: " | "))
+                } else {
+                    AppLog.line("selected model check: selected model files OK")
+                }
+            }
+        }
     }
 }
 

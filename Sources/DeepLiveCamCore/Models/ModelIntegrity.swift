@@ -93,4 +93,144 @@ public enum ModelIntegrity {
         return "\(damaged.count) model file(s) need a new download: \(names). "
             + "\(reason) Use Download again."
     }
+
+    // MARK: - Selected-model startup check
+
+    /// Check the model files selected for the pipeline when the app starts.
+    ///
+    /// Explicit swap, enhancer and upscaler picks are checked in pipeline
+    /// order. When the swapper is "Auto" the first inswapper candidate the
+    /// engine will load is checked instead. A missing or empty file and a file
+    /// with the wrong byte size are reported without hashing; a file with the
+    /// right size is hashed against the catalog SHA-256. Only selected catalog
+    /// files are checked, so unrelated damaged files do not raise a startup
+    /// warning.
+    ///
+    /// This reads and hashes large files synchronously. Call it on a
+    /// background task, not on the main thread. It checks `Task.isCancelled`
+    /// between files so a superseded check stops hashing more files.
+    public static func checkSelectedModels() -> SelectedModelCheckResult {
+        checkSelectedModels(swap: ModelSelection.swapModel,
+                            enhancer: ModelSelection.enhancerModel,
+                            upscaler: ModelSelection.upscalerModel,
+                            statuses: InstalledModels.status(),
+                            modelsRoot: ModelStore.modelsRoot())
+    }
+
+    /// Testable form of `checkSelectedModels()` with an explicit status list
+    /// and models folder. `modelsRoot` is used only to resolve the "Auto"
+    /// swapper candidate.
+    public static func checkSelectedModels(
+        swap: String?, enhancer: String?, upscaler: String?,
+        statuses: [InstalledModels.ModelStatus], modelsRoot: URL
+    ) -> SelectedModelCheckResult {
+        var problems: [SelectedModelProblem] = []
+
+        func catalogStatus(_ name: String?, category: ModelCategory)
+            -> InstalledModels.ModelStatus? {
+            guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !name.isEmpty else { return nil }
+            return statuses.first {
+                $0.entry.category == category && $0.entry.name == name
+            }
+        }
+
+        func check(_ role: SelectedModelRole, _ status: InstalledModels.ModelStatus) {
+            guard !Task.isCancelled else { return }
+            guard status.installed else {
+                problems.append(SelectedModelProblem(
+                    role: role, name: status.entry.name,
+                    message: "The file is missing or empty. Download it again."))
+                return
+            }
+            var checked = status
+            if !checked.sizeMismatch {
+                if let expected = checked.entry.sha256, !expected.isEmpty {
+                    checked.checksum = checksumState(of: checked.url, expectedSHA256: expected)
+                } else {
+                    checked.checksum = .noChecksum
+                }
+            }
+            if let problem = problemDescription(for: checked) {
+                problems.append(SelectedModelProblem(role: role, name: checked.entry.name,
+                                                     message: problem))
+            }
+        }
+
+        let swapName = swap?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let swapName, !swapName.isEmpty {
+            if let status = catalogStatus(swapName, category: .swap) {
+                check(.swap, status)
+            }
+        } else {
+            // Auto follows the engine's own candidate order: the first file
+            // present on disk is the one it will load. A local CoreML copy
+            // has no catalog entry or checksum, so it is skipped safely.
+            let fm = FileManager.default
+            if let actual = SwapEngine.swapCandidates(preferred: nil).first(where: {
+                fm.fileExists(atPath: modelsRoot.appendingPathComponent($0).path)
+            }), let status = catalogStatus(actual, category: .swap) {
+                check(.swap, status)
+            }
+        }
+        if let status = catalogStatus(enhancer, category: .enhancer) { check(.enhancer, status) }
+        if let status = catalogStatus(upscaler, category: .upscaler) { check(.upscaler, status) }
+        return SelectedModelCheckResult(problems: problems)
+    }
+}
+
+/// Role of a model file selected for the pipeline.
+public enum SelectedModelRole: String, Sendable, CaseIterable {
+    case swap = "Swap model"
+    case enhancer = "Enhancer"
+    case upscaler = "Upscaler"
+
+    /// Catalog category that holds this role's files.
+    public var category: ModelCategory {
+        switch self {
+        case .swap: return .swap
+        case .enhancer: return .enhancer
+        case .upscaler: return .upscaler
+        }
+    }
+}
+
+/// One selected model file that failed its size or SHA-256 check.
+public struct SelectedModelProblem: Sendable, Equatable, Identifiable {
+    public let role: SelectedModelRole
+    public let name: String
+    /// Clear sentence that tells the user to download the file again.
+    public let message: String
+
+    public init(role: SelectedModelRole, name: String, message: String) {
+        self.role = role
+        self.name = name
+        self.message = message
+    }
+
+    public var id: String { "\(role.rawValue)|\(name)" }
+
+    /// "Swap model cscs_256.onnx: SHA-256 check failed — … Download it again."
+    public var text: String { "\(role.rawValue) \(name): \(message)" }
+}
+
+/// Outcome of checking the selected swap, enhancer and upscaler files.
+public struct SelectedModelCheckResult: Sendable, Equatable {
+    /// Selected files that failed; empty when every checked file is good.
+    public let problems: [SelectedModelProblem]
+
+    public init(problems: [SelectedModelProblem]) {
+        self.problems = problems
+    }
+
+    public var isOK: Bool { problems.isEmpty }
+
+    /// Clear download-again message for a warning banner or log, or nil when
+    /// all checked files are good.
+    public var summary: String? {
+        guard !problems.isEmpty else { return nil }
+        if problems.count == 1, let problem = problems.first { return problem.text }
+        return "\(problems.count) selected model files need a new download. Download them again.\n"
+            + problems.map(\.text).joined(separator: "\n")
+    }
 }

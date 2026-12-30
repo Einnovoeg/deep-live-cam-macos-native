@@ -20,7 +20,9 @@ there is no Python runtime inside the app bundle.
 - **Image mode** — swap a source face onto a target photo (PNG, JPEG, BMP,
   HEIC), with one-click *Swap source & target*.
 - **Batch mode** — add several target photos/GIFs at once (*Add images…*) or
-  add every supported image in a folder (*Add folder…*), then press
+  add the supported images in a folder (*Add folder…*; files whose names
+  contain `_swapped_` are skipped so a folder re-run does not swap earlier
+  results), then press
   *Swap Images* to run them all with the same source face, swapper, enhancer,
   and upscaler. Each result is saved beside its target with the same
   model-tagged name and save counter (for example
@@ -133,9 +135,9 @@ Honest list — help is welcome on any of these:
 - **Model update check** downloads new `.onnx` files; non-ONNX upstream files
   are listed but not downloadable from the app.
 - **Batch mode limits**: the folder scan is not recursive (subfolders are
-  skipped), it adds every supported image in the folder (including earlier
-  swapped results if they sit in the same folder), batch handles images and
-  GIFs only (not videos), and GIF targets are not upscaled.
+  skipped) and it skips files whose names contain `_swapped_` (earlier swap
+  results; files picked one by one with *Add images…* are still added), batch
+  handles images and GIFs only (not videos), and GIF targets are not upscaled.
 - **Picked face in videos** is matched by position in each frame (there is no
   identity tracker), so it can jump to another face if the picked person moves
   far from that spot or another face passes through it.

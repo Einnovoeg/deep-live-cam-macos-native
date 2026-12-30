@@ -678,7 +678,8 @@ struct ContentView: View {
                     .help("Pick one or more target photos or GIFs for the batch.")
                 Button("Add folder…", action: chooseBatchFolder)
                     .disabled(isWorking)
-                    .help("Add every supported image in a folder (not its subfolders).")
+                    .help("Add supported images in a folder (not its subfolders). "
+                          + "Files with _swapped_ in the name are skipped.")
                 if !batchTargets.isEmpty {
                     Button("Clear") { resetTarget() }
                         .disabled(isWorking)
@@ -1221,7 +1222,8 @@ struct ContentView: View {
         addBatchTargets(panel.urls)
     }
 
-    /// Add every supported image directly inside a chosen folder.
+    /// Add supported images directly inside a chosen folder, except files
+    /// whose names contain `_swapped_` (earlier app results).
     private func chooseBatchFolder() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false
@@ -1233,7 +1235,8 @@ struct ContentView: View {
         let files = BatchImages.imageFiles(in: folder)
         guard !files.isEmpty else {
             batchResults = []
-            job = .failed(message: "No supported images in that folder.")
+            job = .failed(message: "No new target images in that folder "
+                          + "(files with _swapped_ in the name are skipped).")
             return
         }
         addBatchTargets(files)

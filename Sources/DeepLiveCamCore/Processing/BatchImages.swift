@@ -19,9 +19,15 @@ public enum BatchImages {
     ]
 
     /// Supported image files directly inside `folder`, sorted like Finder
-    /// (natural order by file name). Hidden files, subfolders, and other file
-    /// types are skipped. The scan is not recursive, so images inside
-    /// subfolders stay out of the batch.
+    /// (natural order by file name). Hidden files, subfolders, other file
+    /// types, and earlier swap results are skipped. The scan is not recursive,
+    /// so images inside subfolders stay out of the batch.
+    ///
+    /// A file whose name contains `_swapped_` (ignoring case) is treated as an
+    /// earlier app result, for example `photo_swapped_cscs_256.png`. Skipping
+    /// those names lets a user add the same folder again without re-swapping
+    /// the previous outputs. Files chosen by hand with *Add images…* are not
+    /// filtered here.
     public static func imageFiles(in folder: URL) -> [URL] {
         let fm = FileManager.default
         guard let items = try? fm.contentsOfDirectory(
@@ -29,6 +35,11 @@ public enum BatchImages {
             options: [.skipsHiddenFiles]) else { return [] }
         return items.filter { url in
             guard supportedExtensions.contains(url.pathExtension.lowercased()) else {
+                return false
+            }
+            // Earlier app outputs are named `<target>_swapped_<model>...`.
+            // Skip them so adding the folder again only adds real targets.
+            guard !OutputNaming.isSavedResultName(url.lastPathComponent) else {
                 return false
             }
             // Folders named like images (for example `album.png/`) are not

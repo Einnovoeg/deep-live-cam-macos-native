@@ -39,6 +39,19 @@ public enum OutputNaming {
     /// Longest allowed model tag, so file names stay easy to read.
     private static let maxTagLength = 64
 
+    /// Word placed between the target stem and model tags in every auto-saved
+    /// result name. Batch folder scans use it to recognize earlier results.
+    private static let swappedWord = "swapped"
+
+    /// True when `fileName` looks like an auto-saved result, for example
+    /// `photo_swapped_cscs_256.png` (case-insensitive). Folder scans use this
+    /// check so adding a folder again does not re-swap earlier outputs.
+    public static func isSavedResultName(_ fileName: String) -> Bool {
+        let stem = (fileName as NSString).deletingPathExtension
+        return stem.range(of: "_\(swappedWord)_",
+                          options: [.caseInsensitive]) != nil
+    }
+
     /// Edge characters trimmed from a model tag (`_`, `.`, `-`).
     private static let edgeTrimCharacters = CharacterSet(charactersIn: "-._")
 
@@ -86,7 +99,7 @@ public enum OutputNaming {
     public static func outputBaseName(targetName: String, models: [String?]) -> String {
         let last = (targetName as NSString).lastPathComponent
         let stem = (last as NSString).deletingPathExtension
-        var parts = [stem.isEmpty ? "output" : stem, "swapped"]
+        var parts = [stem.isEmpty ? "output" : stem, swappedWord]
         var seen = Set<String>()
         for model in models {
             guard let tag = modelTag(model), seen.insert(tag).inserted else { continue }

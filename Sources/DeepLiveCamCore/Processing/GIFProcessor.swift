@@ -82,13 +82,15 @@ public enum GIFProcessor {
     public static func process(targetURL: URL, outputURL: URL,
                                sourceEmbedding: [Float],
                                engine: SwapEngine,
+                               facePick: FacePick? = nil,
                                onProgress: @Sendable @escaping (Double) -> Void = { _ in }) throws -> URL {
         let frames = try decode(url: targetURL)
         var swapped: [Frame] = []
         swapped.reserveCapacity(frames.count)
         for (i, frame) in frames.enumerated() {
             try Task.checkCancellation()
-            let out = try engine.process(frame.image, sourceEmbedding: sourceEmbedding)
+            let out = try engine.process(frame.image, sourceEmbedding: sourceEmbedding,
+                                         facePick: facePick)
             swapped.append(Frame(image: out, delay: frame.delay))
             onProgress(Double(i + 1) / Double(frames.count))
         }

@@ -100,6 +100,13 @@ struct ContentView: View {
     @State private var targetImage: NSImage?
     @State private var resultImage: NSImage?
     @State private var outputURL: URL?
+    /// Faces detected in the target preview (Vision normalized, origin lower-left).
+    @State private var targetFaces: [CGRect] = []
+    /// Face clicked in the target preview (index into `targetFaces`). Nil uses
+    /// the largest face, or every face when "Process every face" is on.
+    @State private var pickedFaceIndex: Int?
+    /// Token that drops stale async face detection results for an old target.
+    @State private var targetAnalysisID = UUID()
     /// Batch queue: target photos and GIFs picked one by one or from a folder.
     @State private var batchTargets: [URL] = []
     /// Files saved by the latest finished batch run (for "Show in Finder").
@@ -199,7 +206,7 @@ struct ContentView: View {
                 }
                 Section("Options") {
                     Toggle("Process every face", isOn: $settings.manyFaces)
-                        .help("Swap every detected face instead of only the largest one.")
+                        .help("Swap every detected face. When off, click a face in the target preview to swap only that face; otherwise the largest face is used.")
                     Toggle("Mouth mask", isOn: $settings.mouthMask)
                         .help("Keep the target's original mouth region for natural mouth movement.")
                     Slider(value: Binding(get: { settings.opacity }, set: { settings.opacity = $0 }),
@@ -302,6 +309,11 @@ struct ContentView: View {
             if openModelManagerAtLaunch { showModelManager = true }
         }
         .onChange(of: mode) { _, _ in resetTarget() }
+        .onChange(of: settings.manyFaces) { _, all in
+            // "Process every face" and a picked single face are exclusive:
+            // turning the toggle on clears the pick and swaps all faces.
+            if all { pickedFaceIndex = nil }
+        }
         .sheet(isPresented: $showModelManager, onDismiss: refreshModels) {
             ModelManagerView()
         }
@@ -311,7 +323,7 @@ struct ContentView: View {
                 ComparisonView(viewModel: ComparisonViewModel(
                     sourceCG: sourceCG, targetCG: targetCG, originalImage: targetImage,
                     targetURL: targetURL,
-                    settings: settings.snapshot,
+                    settings: currentSnapshot,
                     availableModels: swapperOptions.map(\.name)))
             } else {
                 Text("Choose a source face and a target image first.")
@@ -355,6 +367,79 @@ struct ContentView: View {
         return targetURL
     }
 
+    // MARK: - Face picking
+
+    /// Normalized top-left click point for the face picked in the preview.
+    /// Nil while "Process every face" is on, outside image/video modes, or
+    /// when no face was picked.
+    private var pickedFacePick: FacePick? {
+        guard mode == .image || mode == .video, !settings.manyFaces,
+              let index = pickedFaceIndex, targetFaces.indices.contains(index) else {
+            return nil
+        }
+        let box = targetFaces[index] // Vision normalized, origin lower-left
+        return FacePick(x: Float(box.midX), y: Float(1 - box.midY))
+    }
+
+    /// Settings snapshot with the picked face attached. Jobs and the
+    /// Comparison Matrix use this so the engine swaps the face clicked in the
+    /// target preview. Batch and live mode do not use a target pick.
+    private var currentSnapshot: SwapSettings {
+        var snap = settings.snapshot
+        snap.facePick = pickedFacePick
+        return snap
+    }
+
+    /// Instruction pill shown over a multi-face target preview.
+    private var facePickHint: String? {
+        guard targetFaces.count > 1, mode == .image || mode == .video else { return nil }
+        if settings.manyFaces {
+            return "Swapping every face — click one face to swap only that face."
+        }
+        if let index = pickedFaceIndex, targetFaces.indices.contains(index) {
+            return "Swapping face \(index + 1) of \(targetFaces.count) — click it again to use the largest face."
+        }
+        return "\(targetFaces.count) faces — click the face you want to swap."
+    }
+
+    /// Detect faces in a target preview frame off the main thread. The token
+    /// drops the result if another target was chosen before detection ends.
+    private func analyzeTargetFaces(_ cg: CGImage) {
+        let token = UUID()
+        targetAnalysisID = token
+        targetFaces = []
+        pickedFaceIndex = nil
+        Task.detached(priority: .utility) {
+            // Left-to-right order makes the box numbers read naturally.
+            let faces = ((try? FaceDetectionService().detect(in: cg))?
+                .map(\.boundingBox) ?? []).sorted { $0.minX < $1.minX }
+            await MainActor.run {
+                guard self.targetAnalysisID == token else { return }
+                self.targetFaces = faces
+                AppLog.line("target preview: \(faces.count) face(s) detected")
+            }
+        }
+    }
+
+    /// Pick (or unpick) the face clicked in the target preview. Clicking the
+    /// selected face again goes back to the automatic choice (largest face);
+    /// clicking a face while "Process every face" is on switches to only that
+    /// face. A new pick clears the old result so the preview shows the target.
+    private func pickFace(_ index: Int) {
+        guard !isWorking, mode == .image || mode == .video,
+              targetFaces.indices.contains(index) else { return }
+        if settings.manyFaces { settings.manyFaces = false }
+        pickedFaceIndex = pickedFaceIndex == index ? nil : index
+        if resultImage != nil || outputURL != nil {
+            resultImage = nil
+            outputURL = nil
+        }
+        if case .done = job { job = .idle }
+        let choice = pickedFaceIndex.map { "face \($0 + 1) of \(targetFaces.count)" }
+            ?? "auto (largest or all)"
+        AppLog.line("face pick: \(choice)")
+    }
+
     // MARK: - Preview
 
     @ViewBuilder
@@ -366,35 +451,46 @@ struct ContentView: View {
                 .glassPanel()
         case .image:
             if let shown = resultImage ?? targetImage {
-                if let gifURL = previewGIFURL {
-                    AnimatedImage(url: gifURL)
-                        .frame(minWidth: 480, minHeight: 270, maxHeight: 560)
-                        .glassPanel()
-                        .help("Animated GIF preview — if the target is a GIF, frame 1 shows after swapping.")
-                } else {
-                    Image(nsImage: shown)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .frame(minWidth: 480, minHeight: 270, maxHeight: 560)
-                        .glassPanel()
-                }
+                TargetFacePreview(image: shown, gifURL: previewGIFURL,
+                                  faces: targetFaces, pickedIndex: pickedFaceIndex,
+                                  interactive: !isWorking && targetFaces.count > 1,
+                                  hint: facePickHint, onPick: pickFace)
             } else {
                 emptyPreview(icon: "photo", text: "Choose a target image to begin.")
             }
         case .video:
             if let url = targetURL {
-                VStack(spacing: 6) {
-                    Image(systemName: "film")
-                        .font(.system(size: 44))
-                        .foregroundStyle(.secondary)
-                    Text(url.lastPathComponent).font(.headline)
-                    if let outputURL, case .done = job {
-                        Text("Saved: \(outputURL.lastPathComponent)")
-                            .font(.caption).foregroundStyle(.secondary)
+                if let poster = targetImage {
+                    TargetFacePreview(image: poster, faces: targetFaces,
+                                      pickedIndex: pickedFaceIndex,
+                                      interactive: !isWorking && targetFaces.count > 1,
+                                      hint: facePickHint, onPick: pickFace)
+                        .overlay(alignment: .topLeading) {
+                            Text(url.lastPathComponent)
+                                .font(.caption2)
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(.black.opacity(0.58), in: Capsule())
+                                .padding(10)
+                                .help(url.path)
+                        }
+                } else {
+                    VStack(spacing: 6) {
+                        Image(systemName: "film")
+                            .font(.system(size: 44))
+                            .foregroundStyle(.secondary)
+                        Text(url.lastPathComponent).font(.headline)
+                        if let outputURL, case .done = job {
+                            Text("Saved: \(outputURL.lastPathComponent)")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     }
+                    .frame(minWidth: 480, minHeight: 270)
+                    .glassPanel()
                 }
-                .frame(minWidth: 480, minHeight: 270)
-                .glassPanel()
             } else {
                 emptyPreview(icon: "film", text: "Choose a target video to begin.")
             }
@@ -529,7 +625,7 @@ struct ContentView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                     .disabled(targetURL == nil || sourceCG == nil || isWorking)
-                    .help("Swap the source face onto the target photo or GIF.")
+                    .help("Swap the source face onto the target photo or GIF (only the face picked in the preview when one is picked).")
                 Button {
                     showComparison = true
                 } label: {
@@ -551,7 +647,7 @@ struct ContentView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                     .disabled(targetURL == nil || sourceCG == nil || isWorking)
-                    .help("Swap the source face onto every frame of the target video.")
+                    .help("Swap the source face onto every frame of the target video (only the face picked in the preview when one is picked).")
                 if isWorking { Button("Cancel", action: cancelJob).help("Stop the current job.") }
             case .batch:
                 Button("Add images…", action: chooseBatchImages)
@@ -690,6 +786,8 @@ struct ContentView: View {
         resultImage = nil
         outputURL = nil
         job = .idle
+        // Detect faces on the new target so they can be clicked in the preview.
+        analyzeTargetFaces(oldSourceCG)
         // Source <- the picture that was the target (re-detects + re-crops).
         loadSourceFace(from: newSourceURL)
         AppLog.line("swap source & target: source=\(newSourceURL.lastPathComponent) "
@@ -715,6 +813,7 @@ struct ContentView: View {
         resultImage = nil
         outputURL = nil
         job = .idle
+        analyzeTargetFaces(cg)
     }
 
     // MARK: - Job progress
@@ -741,8 +840,30 @@ struct ContentView: View {
         panel.message = "Select a target video"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         targetURL = url
+        targetImage = nil
+        resultImage = nil
         outputURL = nil
         job = .idle
+        targetFaces = []
+        pickedFaceIndex = nil
+        let token = UUID()
+        targetAnalysisID = token
+        // Decode the first display-oriented frame for the poster preview and
+        // detect its faces, so the user can click the face to swap.
+        Task.detached(priority: .utility) {
+            guard let frame = await videoFirstFrame(of: url) else { return }
+            // Left-to-right order matches the still-photo preview boxes.
+            let faces = ((try? FaceDetectionService().detect(in: frame))?
+                .map(\.boundingBox) ?? []).sorted { $0.minX < $1.minX }
+            await MainActor.run {
+                guard self.mode == .video, self.targetURL == url,
+                      self.targetAnalysisID == token else { return }
+                self.targetImage = NSImage(cgImage: frame,
+                                           size: NSSize(width: frame.width, height: frame.height))
+                self.targetFaces = faces
+                AppLog.line("video preview: poster \(frame.width)x\(frame.height), \(faces.count) face(s)")
+            }
+        }
     }
 
     private func resetTarget() {
@@ -750,6 +871,9 @@ struct ContentView: View {
         targetImage = nil
         resultImage = nil
         outputURL = nil
+        targetFaces = []
+        pickedFaceIndex = nil
+        targetAnalysisID = UUID()
         batchTargets = []
         batchResults = []
         batchRunID = UUID()
@@ -851,7 +975,7 @@ struct ContentView: View {
         guard let targetNS = NSImage(contentsOf: targetURL),
               let targetCG = bakedCGImage(from: targetNS),
               let sourceCG else { return }
-        let snap = settings.snapshot
+        let snap = currentSnapshot
         resetJobProgress()
         report(0.05, "Loading models…")
         AppLog.line("image job: target=\(targetURL.lastPathComponent) baked \(targetCG.width)x\(targetCG.height)")
@@ -866,7 +990,8 @@ struct ContentView: View {
                 await MainActor.run { self.report(0.25, "Reading source face…") }
                 let embedding = try engine.sourceEmbedding(from: sourceCG)
                 await MainActor.run { self.report(0.45, "Swapping face…") }
-                var output = try engine.process(targetCG, sourceEmbedding: embedding)
+                var output = try engine.process(targetCG, sourceEmbedding: embedding,
+                                                facePick: snap.facePick)
                 // Optional whole-image upscale (image output only). Runs in
                 // small CPU tiles with progress so the app stays responsive
                 // and Cancel stops between tiles.
@@ -931,7 +1056,7 @@ struct ContentView: View {
 
     private func runVideoJob() {
         guard let targetURL, let sourceCG else { return }
-        let snap = settings.snapshot
+        let snap = currentSnapshot
         let processor = VideoProcessor()
         videoProcessor = processor
         resetJobProgress()
@@ -994,7 +1119,7 @@ struct ContentView: View {
     /// `<name>_swapped_<models>[_N].gif` beside the target.
     private func runGIFJob(targetURL: URL) {
         guard let sourceCG else { return }
-        let snap = settings.snapshot
+        let snap = currentSnapshot
         resetJobProgress()
         report(0.02, "Loading models…")
         AppLog.line("gif job: target=\(targetURL.lastPathComponent)")
@@ -1013,7 +1138,8 @@ struct ContentView: View {
                 reservedURL = targetOutURL
                 let outURL = try GIFProcessor.process(
                     targetURL: targetURL, outputURL: targetOutURL,
-                    sourceEmbedding: embedding, engine: engine
+                    sourceEmbedding: embedding, engine: engine,
+                    facePick: snap.facePick
                 ) { fraction in
                     Task { @MainActor in
                         if case .working = self.job {

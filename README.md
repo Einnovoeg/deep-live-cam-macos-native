@@ -30,6 +30,12 @@ there is no Python runtime inside the app bundle.
   by frame; the upscaler applies to still photos). Unreadable files are
   logged and skipped, and the status line names them, so the rest of the
   batch finishes.
+- **Pick the face to swap** — when the target photo, GIF preview or video
+  poster frame has more than one face, the preview shows a numbered box on
+  each face. Click a face box to swap only that face; click it again to go
+  back to the largest face. *Process every face* still swaps all faces, and
+  clicking a face while it is on switches to only that face. In a video the
+  picked spot is matched to the nearest face in every frame.
 - **GIF mode** — choose an animated `.gif` as the target; every frame is swapped
   and written beside the target as `<name>_swapped_<swap-model>[_<enhancer>][_N].gif`
   with the original frame delays and loop count preserved.
@@ -125,6 +131,12 @@ Honest list — help is welcome on any of these:
   skipped), it adds every supported image in the folder (including earlier
   swapped results if they sit in the same folder), batch handles images and
   GIFs only (not videos), and GIF targets are not upscaled.
+- **Picked face in videos** is matched by position in each frame (there is no
+  identity tracker), so it can jump to another face if the picked person moves
+  far from that spot or another face passes through it.
+- **Live camera face picking**: the live camera preview still swaps the
+  largest face (or every face with the toggle). Click-to-pick works on target
+  previews (photos, GIFs and video poster frames).
 
 **Found a bug or want to fix one of these?** Please open an issue or pull
 request on the GitHub repository. Contributions, bug reports, and help fixing
@@ -244,7 +256,8 @@ Sources/DeepLiveCamCore/
   Models/                           Catalog, ModelStore, ModelSelection, Downloads,
                                     ModelIntegrity (SHA-256), InstalledModels,
                                     ModelCatalogUpdates
-  Vision/                           RetinaFace, FaceAligner, Vision detection
+  Vision/                           RetinaFace, FaceAligner, Vision detection,
+                                    FaceSelection (picked-face matching)
   Camera/                           AVFoundation camera manager
   Safety/                           On-device Foundation Model info probe
 Sources/DeepLiveCamNative/main.swift  CLI entry point
@@ -252,6 +265,7 @@ App/DeepLiveCamApp/                 SwiftUI application
   UI/ContentView.swift              Main window, live / image / video / batch modes
   UI/ComparisonView.swift           Comparison Matrix + before/after slider
   UI/ModelManagerView.swift         Model Manager + update check
+  UI/FacePickerPreview.swift        Target preview with clickable face boxes
   UI/ImageLoading.swift             Aligned 128px source face crop preview
   CameraFeed.swift, DeepLiveCamApp.swift
 Packaging/Info.plist, AppIcon.icns  Bundle metadata and app icon

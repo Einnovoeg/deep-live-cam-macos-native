@@ -275,6 +275,25 @@ public final class SwapEngine: @unchecked Sendable {
         })
     }
 
+    /// Vision boxes converted to the preview's top-left normalized space, so
+    /// a clicked point can be matched against them.
+    static func normalizedVisionBoxes(_ faces: [FaceDetectionService.DetectedFace]) -> [CGRect] {
+        faces.map { FaceSelection.topLeftRect(fromVision: $0.boundingBox) }
+    }
+
+    /// RetinaFace detections (pixel boxes, top-left origin) converted to
+    /// top-left normalized space.
+    static func normalizedRetinaBoxes(_ dets: [RetinaFaceService.Detection],
+                                      imageSize: CGSize) -> [CGRect] {
+        guard imageSize.width > 0, imageSize.height > 0 else { return [] }
+        return dets.map { d in
+            CGRect(x: d.box.minX / imageSize.width,
+                   y: d.box.minY / imageSize.height,
+                   width: d.box.width / imageSize.width,
+                   height: d.box.height / imageSize.height)
+        }
+    }
+
     /// RetinaFace detections (precise detector kps like the Python app),
     /// cached service, nil when the weight file is absent or fails.
     private func retinaDetections(in image: CGImage) -> [RetinaFaceService.Detection]? {
@@ -374,12 +393,23 @@ public final class SwapEngine: @unchecked Sendable {
 
     // MARK: - Frame swap (cf. process_frame)
 
-    public func process(_ image: CGImage, sourceEmbedding: [Float]) throws -> CGImage {
+    /// Swap the source face onto a target frame. The faces to swap are chosen
+    /// in this order:
+    /// 1. `facePick` (or `settings.facePick` when `facePick` is nil) — the
+    ///    single face at the point clicked in the preview (the containing box,
+    ///    else the nearest box center). `EngineCache` engines are built without
+    ///    a pick, so callers pass the pick here to reuse a warm engine when the
+    ///    user clicks another face.
+    /// 2. `settings.manyFaces` — every detected face.
+    /// 3. Otherwise — the largest detected face.
+    public func process(_ image: CGImage, sourceEmbedding: [Float],
+                        facePick: FacePick? = nil) throws -> CGImage {
         guard sourceEmbedding.count == swapEmbeddingDim else {
             throw SwapError.incompatibleModel(
                 "\(swapModelName) wants a \(swapEmbeddingDim)-D embedding, got \(sourceEmbedding.count)")
         }
         let latent = projectedLatent(sourceEmbedding)
+        let pick = facePick ?? settings.facePick
         var rgb = Self.rgbBytes(from: image)
         let original = rgb.pixels
         let size = CGSize(width: image.width, height: image.height)
@@ -390,7 +420,16 @@ public final class SwapEngine: @unchecked Sendable {
         if let dets = retinaDetections(in: image) {
             via = "retina(\(dets.count))"
             let picked: [RetinaFaceService.Detection]
-            if settings.manyFaces {
+            if let pick {
+                // RetinaFace boxes are pixels with a top-left origin; convert
+                // them to the same normalized space as the preview click.
+                let boxes = Self.normalizedRetinaBoxes(dets, imageSize: size)
+                if let index = FaceSelection.pick(in: boxes, at: pick) {
+                    picked = [dets[index]]
+                } else {
+                    picked = []
+                }
+            } else if settings.manyFaces {
                 picked = dets
             } else if let one = dets.max(by: { $0.box.width * $0.box.height < $1.box.width * $1.box.height }) {
                 picked = [one]
@@ -416,7 +455,14 @@ public final class SwapEngine: @unchecked Sendable {
         } else {
             let faces = try detector.detect(in: image)
             let targets: [FaceDetectionService.DetectedFace]
-            if settings.manyFaces {
+            if let pick {
+                let boxes = Self.normalizedVisionBoxes(faces)
+                if let index = FaceSelection.pick(in: boxes, at: pick) {
+                    targets = [faces[index]]
+                } else {
+                    targets = []
+                }
+            } else if settings.manyFaces {
                 targets = faces
             } else if let one = Self.prominentFace(in: faces) {
                 targets = [one]

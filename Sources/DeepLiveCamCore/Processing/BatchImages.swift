@@ -101,7 +101,8 @@ public enum BatchImageProcessor {
             do {
                 let out = try GIFProcessor.process(
                     targetURL: target, outputURL: outURL,
-                    sourceEmbedding: sourceEmbedding, engine: engine
+                    sourceEmbedding: sourceEmbedding, engine: engine,
+                    facePick: settings.facePick
                 ) { fraction in
                     onProgress(0.1 + fraction * 0.85,
                                "Swapping GIF frames… \(Int(fraction * 100))%")
@@ -126,7 +127,8 @@ public enum BatchImageProcessor {
             throw BatchError.unreadable(target.lastPathComponent)
         }
         onProgress(0.05, "Swapping face…")
-        var output = try engine.process(targetCG, sourceEmbedding: sourceEmbedding)
+        var output = try engine.process(targetCG, sourceEmbedding: sourceEmbedding,
+                                        facePick: settings.facePick)
         // Optional whole-image upscale, same tiled path as a single image.
         var appliedUpscaler: String?
         if let upscaler = settings.upscalerModel, !upscaler.isEmpty {

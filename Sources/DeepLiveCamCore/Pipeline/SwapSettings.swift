@@ -5,6 +5,10 @@ import Foundation
 public struct SwapSettings: Sendable, Equatable {
     public var opacity: Float          // 0...1, cf. globals.opacity
     public var manyFaces: Bool         // cf. globals.many_faces
+    /// Face the user clicked in the target preview (normalized point, origin
+    /// top-left). When set, only the face at that point is swapped; it takes
+    /// priority over `manyFaces` and the default largest-face choice.
+    public var facePick: FacePick?
     public var mouthMask: Bool         // cf. globals.mouth_mask
     public var poissonBlend: Bool      // cf. globals.poisson_blend (no native equivalent — feathered paste-back used)
     public var enhancerGFPGAN: Bool    // cf. fp_ui face_enhancer
@@ -35,6 +39,7 @@ public struct SwapSettings: Sendable, Equatable {
     public init(
         opacity: Float = 1.0,
         manyFaces: Bool = false,
+        facePick: FacePick? = nil,
         mouthMask: Bool = false,
         poissonBlend: Bool = false,
         enhancerGFPGAN: Bool = false,
@@ -54,6 +59,7 @@ public struct SwapSettings: Sendable, Equatable {
     ) {
         self.opacity = min(1, max(0, opacity))
         self.manyFaces = manyFaces
+        self.facePick = facePick
         self.mouthMask = mouthMask
         self.poissonBlend = poissonBlend
         self.enhancerGFPGAN = enhancerGFPGAN

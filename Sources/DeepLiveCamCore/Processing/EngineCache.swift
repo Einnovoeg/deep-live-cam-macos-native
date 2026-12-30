@@ -7,7 +7,10 @@ import Foundation
 /// option set can reuse the warm engine instead. The cache key includes every
 /// setting that changes inference (swapper, enhancer, upscaler, forehead,
 /// opacity, sharpness, face flags), so a settings change never reuses a stale
-/// engine. Kept small (two engines) so RAM stays bounded.
+/// engine. The clicked face is not part of the engine identity: cached engines
+/// are built without a pick and callers pass `facePick` to `process`, so
+/// switching faces in the preview keeps the warm engine. Kept small (two
+/// engines) so RAM stays bounded.
 @available(macOS 15, *)
 public final class EngineCache: @unchecked Sendable {
     private let lock = NSLock()
@@ -44,8 +47,13 @@ public final class EngineCache: @unchecked Sendable {
             return engine
         }
         lock.unlock()
+        // Face picking is a per-swap choice, not an inference option: build
+        // the cached engine without a pick so any pick can reuse it. Callers
+        // pass the pick to `SwapEngine.process(_:sourceEmbedding:facePick:)`.
+        var buildSettings = settings
+        buildSettings.facePick = nil
         guard let built = try? SwapEngine(modelsDir: modelsDir, insightDir: insightDir,
-                                           settings: settings) else { return nil }
+                                           settings: buildSettings) else { return nil }
         lock.lock()
         // Another thread may have built the same entry meanwhile.
         if let hit = entries.first(where: { $0.key == key }) {

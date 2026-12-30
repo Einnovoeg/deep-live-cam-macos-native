@@ -40,6 +40,41 @@ public func writePNG(_ image: CGImage, to url: URL) throws {
     }
 }
 
+/// Decode the first display-oriented video frame for the target preview.
+/// Applies the track's preferred transform (like `VideoProcessor`), so face
+/// boxes drawn on this frame line up with the frames the engine swaps.
+/// Returns nil when the file has no readable video frame.
+@available(macOS 15, *)
+public func videoFirstFrame(of url: URL) async -> CGImage? {
+    let asset = AVURLAsset(url: url)
+    let generator = AVAssetImageGenerator(asset: asset)
+    generator.appliesPreferredTrackTransform = true
+    // Ask for the frame at zero, with a small forward tolerance for files
+    // whose first sample starts a little after zero.
+    generator.requestedTimeToleranceBefore = .zero
+    generator.requestedTimeToleranceAfter = CMTime(seconds: 0.5, preferredTimescale: 600)
+    if let first = try? await generator.image(at: .zero) {
+        return first.image
+    }
+    // Offset or edited tracks can start later than zero. The track's first
+    // non-empty segment gives the first sample's presentation time (a lead-in
+    // empty edit keeps timeRange at zero, so it is not enough).
+    if let track = try? await asset.loadTracks(withMediaType: .video).first,
+       let segments = try? await track.load(.segments),
+       let firstSample = segments.first(where: { !$0.isEmpty })?.timeMapping.target.start,
+       firstSample > .zero {
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = .zero
+        if let first = try? await generator.image(at: firstSample) {
+            return first.image
+        }
+    }
+    // Last resort: let AVFoundation pick the nearest available frame to zero.
+    generator.requestedTimeToleranceBefore = .positiveInfinity
+    generator.requestedTimeToleranceAfter = .positiveInfinity
+    return (try? await generator.image(at: .zero))?.image
+}
+
 // MARK: - Video job (cf. core.start image-to-video branch, AVFoundation pipes)
 
 /// Decodes with `AVAssetReader`, swaps every frame with `SwapEngine`, encodes
@@ -165,7 +200,8 @@ public final class VideoProcessor: @unchecked Sendable {
                     guard let cg = self.ciContext.createCGImage(ciImage, from: ciImage.extent) else { continue }
                     let swapped: CGImage
                     do {
-                        swapped = try engine.process(cg, sourceEmbedding: sourceEmbedding)
+                        swapped = try engine.process(cg, sourceEmbedding: sourceEmbedding,
+                                                     facePick: settings.facePick)
                     } catch {
                         failed = error
                         break

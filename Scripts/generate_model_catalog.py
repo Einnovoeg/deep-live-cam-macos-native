@@ -1,19 +1,30 @@
 #!/usr/bin/env python3
 """Regenerate the model catalog embedded in ModelCatalog.swift.
 
-Reads the HuggingFace tree API for the repo the app downloads from
-(`hacksider/deep-live-cam`), classifies every file, and rewrites the array
-between the `catalog:begin` / `catalog:end` markers in
-`Sources/DeepLiveCamCore/Models/ModelCatalog.swift`.
+Reads the HuggingFace tree API for the repos the app downloads from
+(`hacksider/deep-live-cam`, plus `facefusion/models-3.3.0` for the HyperSwap
+files) and rewrites the array between the `catalog:begin` / `catalog:end`
+markers in `Sources/DeepLiveCamCore/Models/ModelCatalog.swift`.
+
+By default the script refreshes the entries that are already pinned in
+`ModelCatalog.swift`: it re-reads each pinned file's byte size and SHA-256
+checksum from the tree APIs and keeps the pinned scope. New upstream files
+are shown in the app by `ModelCatalogUpdates`; pass `--all` to rebuild the
+whole upstream collection (this adds every non-skipped upstream file).
 
 Usage:
-    python3 Scripts/generate_model_catalog.py            # rewrite the array
+    python3 Scripts/generate_model_catalog.py            # refresh pinned entries
     python3 Scripts/generate_model_catalog.py --check     # exit 1 if it drifts
     python3 Scripts/generate_model_catalog.py --list      # print the catalog
+    python3 Scripts/generate_model_catalog.py --all       # include all upstream files
 
-Sizes come straight from the API and must be byte-exact: ModelDownloader
-verifies every transfer against them and discards a mismatch.
+Sizes and SHA-256 checksums come straight from the API (`size` and `lfs.oid`)
+and must be exact: ModelDownloader verifies every transfer against both and
+discards a mismatch. Files HuggingFace stores outside LFS have no SHA-256
+in the tree API; those entries get no checksum and fall back to size only.
 """
+
+from __future__ import annotations
 
 import argparse
 import json
@@ -24,6 +35,9 @@ from pathlib import Path
 
 REPO = "hacksider/deep-live-cam"
 API = f"https://huggingface.co/api/models/{REPO}/tree/main?recursive=true"
+FACE_FUSION_REPO = "facefusion/models-3.3.0"
+FACE_FUSION_API = (f"https://huggingface.co/api/models/{FACE_FUSION_REPO}"
+                   "/tree/main?recursive=true")
 ROOT = Path(__file__).resolve().parent.parent
 SWIFT = ROOT / "Sources/DeepLiveCamCore/Models/ModelCatalog.swift"
 BEGIN = "// catalog:begin (generated — do not hand-edit)"
@@ -93,11 +107,23 @@ CATEGORY_BLURB = {
 }
 
 
-def fetch() -> list[dict]:
-    request = urllib.request.Request(API, headers={"User-Agent": "DLC-catalog-gen"})
+def fetch(url: str = API) -> list[dict]:
+    request = urllib.request.Request(url, headers={"User-Agent": "DLC-catalog-gen"})
     with urllib.request.urlopen(request, timeout=60) as response:
         tree = json.load(response)
     return [item for item in tree if item["type"] == "file"]
+
+
+def sha256_of(item: dict) -> str | None:
+    """SHA-256 checksum HuggingFace stores for an LFS file (`lfs.oid`).
+
+    Small files kept in git (not LFS) only have a git blob SHA-1, so they get
+    None instead of a wrong checksum.
+    """
+    oid = (item.get("lfs") or {}).get("oid")
+    if isinstance(oid, str) and re.fullmatch(r"[0-9a-f]{64}", oid):
+        return oid
+    return None
 
 
 def fmt(path: str) -> str:
@@ -149,29 +175,60 @@ def describe(path: str, name: str, cat: str) -> str:
     return DESCRIPTIONS.get(path) or DESCRIPTIONS.get(name) or CATEGORY_BLURB[cat]
 
 
-def build(files: list[dict]) -> list[tuple]:
+HYPER_SWAP_FILES = (
+    "hyperswap_1a_256.onnx",
+    "hyperswap_1b_256.onnx",
+    "hyperswap_1c_256.onnx",
+)
+
+
+def pinned_paths(swift_text: str) -> set[str]:
+    """Remote paths already pinned between the catalog markers."""
+    start = swift_text.index(BEGIN)
+    end = swift_text.index(END)
+    return set(re.findall(
+        r'CatalogEntry\(name: "[^"]+", remotePath: "([^"]+)"',
+        swift_text[start:end]))
+
+
+def build(files: list[dict], facefusion_files: list[dict],
+          pinned: set[str] | None = None) -> list[tuple]:
+    """Build catalog rows.
+
+    `pinned` limits the result to the remote paths already in the committed
+    catalog (the default refresh); None means every upstream file.
+    """
     entries = []
     for item in files:
         path, size = item["path"], item["size"]
+        if pinned is not None and path not in pinned:
+            continue
         if path.startswith(SKIP_PREFIX) or path.endswith(SKIP_SUFFIX):
             continue
         name = path.rsplit("/", 1)[-1]
         cat = category(path, name)
         kind = fmt(path)
         entries.append((path, name, size, cat, destination(path),
-                        support(path, cat, kind), kind, describe(path, name, cat)))
+                        support(path, cat, kind), kind, describe(path, name, cat),
+                        sha256_of(item)))
     # The upstream hacksider repo no longer hosts the HyperSwap files (404).
     # Keep them in the catalog; ModelCatalog.downloadURL fetches them from the
-    # FaceFusion Labs model repo (facefusion/models-3.3.0) instead.
+    # FaceFusion Labs model repo (facefusion/models-3.3.0) instead. Size and
+    # SHA-256 come from that repo's tree API.
     present = {e[1] for e in entries}
-    for name, size in (
-        ("hyperswap_1a_256.onnx", 402742682),
-        ("hyperswap_1b_256.onnx", 402742682),
-        ("hyperswap_1c_256.onnx", 402742682),
-    ):
-        if name not in present:
-            entries.append((name, name, size, "swap", "models", "supported",
-                            "ONNX", DESCRIPTIONS[name]))
+    facefusion = {item["path"].rsplit("/", 1)[-1]: item for item in facefusion_files}
+    for name in HYPER_SWAP_FILES:
+        if name not in present and (pinned is None or name in pinned):
+            item = facefusion.get(name)
+            if item is None:
+                raise SystemExit(
+                    f"{name} not found in the {FACE_FUSION_REPO} tree API")
+            sha = sha256_of(item)
+            if sha is None:
+                raise SystemExit(
+                    f"{name} in {FACE_FUSION_REPO} has no LFS SHA-256")
+            entries.append((name, name, item["size"], "swap", "models",
+                            "supported", "ONNX", DESCRIPTIONS[name], sha))
     entries.sort(key=lambda e: (CATEGORY_ORDER.index(e[3]), e[1].lower()))
     return entries
 
@@ -180,12 +237,13 @@ def render(entries: list[tuple]) -> str:
     def esc(text: str) -> str:
         return text.replace("\\", "\\\\").replace('"', '\\"')
     lines = []
-    for path, name, size, cat, dest, sup, kind, desc in entries:
+    for path, name, size, cat, dest, sup, kind, desc, sha in entries:
+        sha_part = f', sha256: "{sha}"' if sha else ""
         lines.append(
             '        CatalogEntry(name: "%s", remotePath: "%s", size: %d, '
             'category: .%s, destination: .%s, support: .%s, format: "%s", '
-            'summary: "%s"),'
-            % (esc(name), esc(path), size, cat, dest, sup, kind, esc(desc)))
+            'summary: "%s"%s),'
+            % (esc(name), esc(path), size, cat, dest, sup, kind, esc(desc), sha_part))
     return "\n".join(lines)
 
 
@@ -201,11 +259,14 @@ def main() -> int:
                         help="exit 1 if the committed catalog is stale")
     parser.add_argument("--list", action="store_true",
                         help="print entries instead of writing")
+    parser.add_argument("--all", action="store_true",
+                        help="include every upstream file, not only the pinned entries")
     args = parser.parse_args()
 
-    entries = build(fetch())
-    body = render(entries)
     text = SWIFT.read_text()
+    pinned = None if args.all else pinned_paths(text)
+    entries = build(fetch(), fetch(FACE_FUSION_API), pinned)
+    body = render(entries)
 
     if args.list:
         for row in entries:

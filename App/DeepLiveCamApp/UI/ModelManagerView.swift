@@ -19,6 +19,10 @@ final class ModelManagerViewModel {
     var progressFraction = 0.0
     var etaText: String?
     var message: String?
+    var messageIsError = false
+    var verifying = false
+    var verifyText = ""
+    var verifyingIDs: Set<String> = []
 
     var modelsRootPath = ""
     var insightfaceRootPath = ""
@@ -33,7 +37,19 @@ final class ModelManagerViewModel {
 
     private var task: Task<Void, Never>?
     private var updateTask: Task<Void, Never>?
+    private var verifyTask: Task<Void, Never>?
     private var eta = ProgressETA()
+
+    private struct CachedCheck {
+        let size: Int64
+        let modified: Date?
+        /// Expected SHA-256 this result was computed for.
+        let sha256: String
+        let state: ChecksumState
+    }
+    /// In-memory checksum results keyed by file path; reused only while the
+    /// file's size, modification date and expected SHA-256 stay the same.
+    private static var checksumCache: [String: CachedCheck] = [:]
 
     var installedCount: Int { statuses.filter(\.installed).count }
     var selectedEntries: [CatalogEntry] {
@@ -60,7 +76,7 @@ final class ModelManagerViewModel {
         guard let storage else { return "Measuring…" }
         return "On disk \(ModelCatalog.sizeText(storage.totalBytes)) in "
             + "\(storage.totalFiles) files · "
-            + "\(ModelCatalog.sizeText(storage.catalogInstalledBytes)) catalog-verified · "
+            + "\(ModelCatalog.sizeText(storage.catalogInstalledBytes)) in catalog · "
             + "\(freeSpaceText) free"
     }
 
@@ -95,7 +111,29 @@ final class ModelManagerViewModel {
     // MARK: - Refresh
 
     func refresh() {
-        statuses = InstalledModels.status()
+        var fresh = InstalledModels.status()
+        for index in fresh.indices {
+            guard fresh[index].installed else { continue }
+            let entry = fresh[index].entry
+            guard let expected = entry.sha256, !expected.isEmpty else {
+                fresh[index].checksum = .noChecksum
+                continue
+            }
+            if fresh[index].sizeMismatch {
+                fresh[index].checksum = .unchecked
+                continue
+            }
+            let url = fresh[index].url
+            let stamp = Self.stamp(url)
+            if let cached = Self.checksumCache[url.path],
+               cached.size == stamp.size, cached.modified == stamp.modified,
+               cached.sha256 == expected.lowercased() {
+                fresh[index].checksum = cached.state
+            } else {
+                fresh[index].checksum = .unchecked
+            }
+        }
+        statuses = fresh
         let usage = InstalledModels.storage()
         storage = usage
         modelsRootPath = ModelStore.modelsRoot().path
@@ -130,8 +168,9 @@ final class ModelManagerViewModel {
                 if let error = report.error {
                     self.updateMessage = error
                 } else if report.hasUpdates {
-                    self.updateMessage = "Found \(report.newFiles.count) new file(s) and "
-                        + "\(report.sizeChanges.count) size change(s) upstream."
+                    self.updateMessage = "Found \(report.newFiles.count) new file(s), "
+                        + "\(report.sizeChanges.count) size change(s), "
+                        + "\(report.checksumChanges.count) checksum change(s) upstream."
                 } else {
                     self.updateMessage = "Up to date — all \(report.remoteCount) upstream files are in the catalog."
                 }
@@ -148,15 +187,109 @@ final class ModelManagerViewModel {
         download([entry])
     }
 
+    // MARK: - Checksum verification
+
+    /// Hash installed catalog files off the main thread and compare each one
+    /// with the SHA-256 checksum HuggingFace stores. Files whose size and
+    /// modification date match a cached result are skipped unless `force` is
+    /// true (the "Verify checksums" button always re-hashes).
+    func verifyChecksums(force: Bool = false) {
+        guard !busy, !verifying else { return }
+        let targets = statuses.filter { status in
+            guard status.installed, !status.sizeMismatch,
+                  let sha = status.entry.sha256, !sha.isEmpty else { return false }
+            return force || status.checksum == .unchecked
+        }
+        let priorMessage = message
+        let priorIsError = messageIsError
+        guard !targets.isEmpty else {
+            finishVerification(hashed: 0, priorMessage: priorMessage, priorIsError: priorIsError)
+            return
+        }
+        verifying = true
+        verifyingIDs = Set(targets.map(\.entry.id))
+        verifyText = "Checking SHA-256… 0/\(targets.count)"
+        verifyTask = Task { [weak self] in
+            guard let self else { return }
+            var hashed = 0
+            for (index, target) in targets.enumerated() {
+                if Task.isCancelled { break }
+                let url = target.url
+                let expected = target.entry.sha256
+                let state = await Task.detached(priority: .utility) {
+                    ModelIntegrity.checksumState(of: url, expectedSHA256: expected)
+                }.value
+                if Task.isCancelled { break }
+                hashed = index + 1
+                self.applyChecksum(state, to: target.entry.id,
+                                   sha256: expected ?? "", url: url)
+                self.verifyText = "Checking SHA-256… \(hashed)/\(targets.count)"
+            }
+            guard !Task.isCancelled else { return }
+            self.verifying = false
+            self.verifyingIDs = []
+            self.verifyText = ""
+            self.verifyTask = nil
+            self.finishVerification(hashed: hashed, priorMessage: priorMessage,
+                                    priorIsError: priorIsError)
+        }
+    }
+
+    func cancelVerification() {
+        guard verifying || verifyTask != nil else { return }
+        verifyTask?.cancel()
+        verifyTask = nil
+        verifying = false
+        verifyingIDs = []
+        verifyText = ""
+    }
+
+    private func applyChecksum(_ state: ChecksumState, to id: String,
+                               sha256: String, url: URL) {
+        if let index = statuses.firstIndex(where: { $0.entry.id == id }) {
+            statuses[index].checksum = state
+            let value = Self.stamp(url)
+            Self.checksumCache[url.path] = CachedCheck(size: value.size,
+                                                       modified: value.modified,
+                                                       sha256: sha256.lowercased(),
+                                                       state: state)
+        }
+        verifyingIDs.remove(id)
+    }
+
+    private func finishVerification(hashed: Int, priorMessage: String?, priorIsError: Bool) {
+        if let summary = ModelIntegrity.damagedSummary(for: statuses) {
+            message = summary
+            messageIsError = true
+            return
+        }
+        if hashed > 0, priorMessage == nil {
+            message = "All installed model files match their SHA-256 checksums."
+            messageIsError = false
+        } else {
+            message = priorMessage
+            messageIsError = priorIsError
+        }
+    }
+
+    private static func stamp(_ url: URL) -> (size: Int64, modified: Date?) {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let modified = attrs?[.modificationDate] as? Date
+        return (size, modified)
+    }
+
     // MARK: - Downloads
 
-    func download(_ entries: [CatalogEntry]) {
+    func download(_ entries: [CatalogEntry], force: Bool = false) {
         guard !entries.isEmpty, !busy else { return }
+        cancelVerification()
         let downloader = ModelDownloader()
         let modelsRoot = ModelStore.modelsRoot()
         let insightRoot = ModelStore.insightfaceRoot()
         busy = true
         message = nil
+        messageIsError = false
         progressFraction = 0
         progressText = "Starting…"
         eta = ProgressETA()
@@ -164,7 +297,8 @@ final class ModelManagerViewModel {
         task = Task {
             do {
                 try await downloader.download(entries, modelsRoot: modelsRoot,
-                                              insightfaceRoot: insightRoot) { progress in
+                                              insightfaceRoot: insightRoot,
+                                              skipExisting: !force) { progress in
                     Task { @MainActor in
                         self.progressFraction = progress.overallFraction
                         self.progressText = "\(progress.file) — "
@@ -173,15 +307,59 @@ final class ModelManagerViewModel {
                     }
                 }
                 await MainActor.run {
+                    self.cacheDownloaded(entries, modelsRoot: modelsRoot,
+                                         insightfaceRoot: insightRoot)
                     self.finishDownload("Downloaded \(entries.count) file(s) — now "
                         + "\(ModelCatalog.sizeText(self.storage?.totalBytes ?? 0)) on disk.")
+                    self.verifyChecksums()
                 }
             } catch is CancellationError {
                 await MainActor.run { self.finishDownload("Download cancelled.") }
             } catch {
-                await MainActor.run { self.finishDownload(error.localizedDescription) }
+                await MainActor.run {
+                    self.finishDownload(error.localizedDescription, isError: true)
+                }
             }
         }
+    }
+
+    /// Remember that freshly downloaded files passed the SHA-256 check, so
+    /// the background verification does not hash them a second time.
+    private func cacheDownloaded(_ entries: [CatalogEntry], modelsRoot: URL,
+                                 insightfaceRoot: URL) {
+        for entry in entries {
+            guard let sha = entry.sha256, !sha.isEmpty else { continue }
+            let url = ModelCatalog.localURL(entry, modelsRoot: modelsRoot,
+                                            insightfaceRoot: insightfaceRoot)
+            let value = Self.stamp(url)
+            guard value.size > 0 else { continue }
+            Self.checksumCache[url.path] = CachedCheck(size: value.size,
+                                                       modified: value.modified,
+                                                       sha256: sha.lowercased(),
+                                                       state: .verified)
+        }
+    }
+
+    /// Delete a damaged file (and its cached checksum), then download a fresh
+    /// copy from HuggingFace.
+    func redownload(_ entry: CatalogEntry) {
+        guard !busy else { return }
+        cancelVerification()
+        let modelsRoot = ModelStore.modelsRoot()
+        let insightRoot = ModelStore.insightfaceRoot()
+        do {
+            try ModelDownloader().remove(entry, modelsRoot: modelsRoot,
+                                         insightfaceRoot: insightRoot)
+        } catch {
+            message = error.localizedDescription
+            messageIsError = true
+            return
+        }
+        let url = ModelCatalog.localURL(entry, modelsRoot: modelsRoot,
+                                        insightfaceRoot: insightRoot)
+        Self.checksumCache[url.path] = nil
+        refresh()
+        download([entry], force: true)
     }
 
     /// Record a progress reading and refresh the remaining-time text.
@@ -194,8 +372,9 @@ final class ModelManagerViewModel {
     /// Clear the progress bar, re-measure the folders, then describe the
     /// outcome (the message is built after the refresh, so it can quote the
     /// new on-disk total).
-    private func finishDownload(_ message: @autoclosure () -> String?) {
+    private func finishDownload(_ message: @autoclosure () -> String?, isError: Bool = false) {
         busy = false
+        messageIsError = isError
         progressText = ""
         eta = ProgressETA()
         etaText = nil
@@ -231,12 +410,19 @@ final class ModelManagerViewModel {
     }
 
     func remove(_ entry: CatalogEntry) {
+        cancelVerification()
+        let modelsRoot = ModelStore.modelsRoot()
+        let insightRoot = ModelStore.insightfaceRoot()
         do {
-            try ModelDownloader().remove(entry, modelsRoot: ModelStore.modelsRoot(),
-                                         insightfaceRoot: ModelStore.insightfaceRoot())
+            try ModelDownloader().remove(entry, modelsRoot: modelsRoot,
+                                         insightfaceRoot: insightRoot)
+            let url = ModelCatalog.localURL(entry, modelsRoot: modelsRoot,
+                                            insightfaceRoot: insightRoot)
+            Self.checksumCache[url.path] = nil
             refresh()
         } catch {
             message = error.localizedDescription
+            messageIsError = true
         }
     }
 
@@ -246,14 +432,18 @@ final class ModelManagerViewModel {
         guard let url = Self.pickFolder(message: "Choose the folder that holds the "
             + "swap / enhancer models (you can pick an external drive).") else { return }
         ModelStore.customModelsRoot = url
+        cancelVerification()
         refresh()
+        verifyChecksums()
     }
 
     func chooseInsightfaceFolder() {
         guard let url = Self.pickFolder(message: "Choose the InsightFace buffalo_l folder "
             + "(you can pick an external drive).") else { return }
         ModelStore.customInsightfaceRoot = url
+        cancelVerification()
         refresh()
+        verifyChecksums()
     }
 
     func chooseSharedRoot() {
@@ -261,14 +451,20 @@ final class ModelManagerViewModel {
             + "models/ and insightface/buffalo_l/ are created inside it.") else { return }
         if !ModelStore.adoptSharedRoot(url) {
             message = "Couldn't create folders in \(url.path)."
+            messageIsError = true
         }
+        cancelVerification()
         refresh()
+        verifyChecksums()
     }
 
     func useDefaults() {
         ModelStore.resetToDefaults()
         message = "Using the auto-detected locations."
+        messageIsError = false
+        cancelVerification()
         refresh()
+        verifyChecksums()
     }
 
     func reveal(_ path: String) {
@@ -306,7 +502,11 @@ struct ModelManagerView: View {
             }
         }
         .frame(minWidth: 900, minHeight: 580)
-        .onAppear { model.refresh() }
+        .onAppear {
+            model.refresh()
+            model.verifyChecksums()
+        }
+        .onDisappear { model.cancelVerification() }
     }
 
     // MARK: - Header
@@ -320,6 +520,11 @@ struct ModelManagerView: View {
                 Text("\(model.installedCount)/\(ModelCatalog.all.count) installed")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Button(model.verifying ? "Checking…" : "Verify checksums") {
+                    model.verifyChecksums(force: true)
+                }
+                .disabled(model.busy || model.verifying)
+                .help("Check every installed model file against the SHA-256 checksum HuggingFace stores.")
                 Button("Done") { dismiss() }
                     .keyboardShortcut(.defaultAction)
                     .help("Close the Model Manager.")
@@ -343,8 +548,16 @@ struct ModelManagerView: View {
                 }
                 Button("Cancel download") { model.cancel() }
                     .help("Stop the current model download.")
+            } else if model.verifying {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(model.verifyText).font(.caption).foregroundStyle(.secondary)
+                }
             } else if let message = model.message {
-                Text(message).font(.caption).foregroundStyle(.secondary)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(model.messageIsError ? Color.red : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(14)
@@ -362,7 +575,7 @@ struct ModelManagerView: View {
                     model.checkForUpdates()
                 }
                 .disabled(model.checkingUpdates || model.busy)
-                .help("Ask HuggingFace whether new models were published or a catalog size changed.")
+                .help("Ask HuggingFace whether new models were published or a catalog size or checksum changed.")
                 if model.checkingUpdates { ProgressView().controlSize(.small) }
                 Spacer()
                 if let message = model.updateMessage {
@@ -399,6 +612,10 @@ struct ModelManagerView: View {
                 }
                 ForEach(report.sizeChanges.prefix(4), id: \.self) { change in
                     Text("Size change: \(change)")
+                        .font(.caption2).foregroundStyle(.orange)
+                }
+                ForEach(report.checksumChanges.prefix(4), id: \.self) { change in
+                    Text("Checksum change: \(change)")
                         .font(.caption2).foregroundStyle(.orange)
                 }
             }
@@ -554,6 +771,32 @@ struct ModelManagerView: View {
                             .labelStyle(.titleAndIcon)
                             .font(.caption2)
                             .foregroundStyle(.green)
+                        if model.verifyingIDs.contains(status.entry.id) {
+                            HStack(spacing: 4) {
+                                ProgressView().controlSize(.mini)
+                                Text("checking SHA-256…")
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                        } else {
+                            switch status.checksum {
+                            case .verified:
+                                Label("SHA-256 OK", systemImage: "checkmark.shield.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.green)
+                                    .help("Matches the SHA-256 checksum HuggingFace stores for this file.")
+                            case .mismatch:
+                                Label("SHA-256 mismatch", systemImage: "xmark.shield.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.red)
+                                    .help("The file on disk does not match the checksum HuggingFace stores.")
+                            case .unreadable:
+                                Label("SHA-256 unreadable", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                            case .unchecked, .noChecksum:
+                                EmptyView()
+                            }
+                        }
                     }
                     if status.sizeMismatch {
                         Text("size mismatch").font(.caption2).foregroundStyle(.orange)
@@ -562,6 +805,13 @@ struct ModelManagerView: View {
                 Text(status.entry.summary)
                     .font(.caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if let problem = ModelIntegrity.problemDescription(for: status) {
+                    Label(problem, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .help("This file is bad. Use Download again to replace it with a fresh copy from HuggingFace.")
+                }
                 // Swappers that need extra files (CSCS needs its own ArcFace
                 // model and identity adapter) show their dependency state here.
                 if !InstalledModels.companionEntries(for: status.entry.name).isEmpty {
@@ -589,26 +839,35 @@ struct ModelManagerView: View {
                 }
             }
             Spacer(minLength: 8)
-            VStack(alignment: .trailing, spacing: 1) {
-                Text(status.entry.sizeText)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                if status.installed, status.sizeMismatch {
-                    // What the file really occupies when it drifted from the
-                    // catalog size (partial or replaced by hand).
-                    Text("on disk \(ModelCatalog.sizeText(status.bytes))")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.orange)
+            VStack(alignment: .trailing, spacing: 4) {
+                VStack(alignment: .trailing, spacing: 1) {
+                    Text(status.entry.sizeText)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    if status.installed, status.sizeMismatch {
+                        // What the file really occupies when it drifted from the
+                        // catalog size (partial or replaced by hand).
+                        Text("on disk \(ModelCatalog.sizeText(status.bytes))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.orange)
+                    }
                 }
-            }
-            if status.installed {
-                Button("Delete") { model.remove(status.entry) }
-                    .disabled(model.busy)
-                    .help("Remove \(status.entry.name) from disk.")
-            } else {
-                Button("Download") { model.download([status.entry]) }
-                    .disabled(model.busy)
-                    .help("Download \(status.entry.name) from HuggingFace.")
+                HStack(spacing: 6) {
+                    if status.installed, status.damaged {
+                        Button("Download again") { model.redownload(status.entry) }
+                            .disabled(model.busy)
+                            .help("Delete the damaged file and download a fresh copy from HuggingFace (checked by SHA-256).")
+                    } else if !status.installed {
+                        Button("Download") { model.download([status.entry]) }
+                            .disabled(model.busy)
+                            .help("Download \(status.entry.name) from HuggingFace and check its SHA-256.")
+                    }
+                    if status.installed {
+                        Button("Delete") { model.remove(status.entry) }
+                            .disabled(model.busy)
+                            .help("Remove \(status.entry.name) from disk.")
+                    }
+                }
             }
         }
         .padding(.vertical, 3)

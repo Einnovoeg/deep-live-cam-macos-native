@@ -23,10 +23,18 @@ public enum InstalledModels {
         public let url: URL
         public let installed: Bool
         public let bytes: Int64
+        /// Result of comparing the file to the catalog SHA-256. `status()`
+        /// does not hash files synchronously, so this starts as `.unchecked`;
+        /// the Model Manager and `--verify` fill it in.
+        public var checksum: ChecksumState = .unchecked
         public var id: String { entry.id }
         /// Installed but not the size the catalog expects (partial/corrupt).
         public var sizeMismatch: Bool {
             installed && entry.size > 0 && bytes != entry.size
+        }
+        /// Installed and known to be bad (wrong byte size or SHA-256 mismatch).
+        public var damaged: Bool {
+            installed && (sizeMismatch || checksum.isBad)
         }
     }
 
@@ -107,8 +115,8 @@ public enum InstalledModels {
         public let modelsFiles: Int
         public let insightfaceBytes: Int64
         public let insightfaceFiles: Int
-        /// Bytes the catalog accounts for that are present (sum of the exact
-        /// catalog sizes), i.e. the part of `totalBytes` that is verified.
+        /// Bytes the catalog accounts for that are present on disk (sum of the
+        /// exact catalog sizes). This is not a checksum result.
         public let catalogInstalledBytes: Int64
         public let freeBytes: Int64?
         public let isCustomModelsRoot: Bool

@@ -2,10 +2,12 @@ import Foundation
 
 /// In-app model fetcher for the full `hacksider/deep-live-cam` collection.
 ///
-/// Mirrors `modules/model_downloader.py`: byte-exact sizes are verified and a
-/// truncated transfer is discarded; interrupted transfers resume from a
-/// `.part` file. Unlike the Python helper this can write into **any** folder,
-/// so a user can keep models on a different drive (see `ModelStore`).
+/// Mirrors `modules/model_downloader.py`: byte-exact sizes are verified, every
+/// file is also checked against the SHA-256 checksum HuggingFace stores, and a
+/// bad transfer is discarded with a clear error so it can be downloaded again.
+/// Interrupted transfers resume from a `.part` file. Unlike the Python helper
+/// this can write into **any** folder, so a user can keep models on a
+/// different drive (see `ModelStore`).
 @available(macOS 15, *)
 public final class ModelDownloader: @unchecked Sendable {
     public init() {}
@@ -28,6 +30,8 @@ public final class ModelDownloader: @unchecked Sendable {
         case badURL(String)
         case http(String, Int)
         case sizeMismatch(String, Int64, Int64)
+        /// File name.
+        case checksumMismatch(String)
         case transport(String)
 
         public var errorDescription: String? {
@@ -35,7 +39,9 @@ public final class ModelDownloader: @unchecked Sendable {
             case .badURL(let f): return "Bad download URL for \(f)."
             case .http(let f, let code): return "\(f): server returned HTTP \(code)."
             case .sizeMismatch(let f, let got, let want):
-                return "\(f): got \(got) bytes, expected \(want) — discarded."
+                return "\(f): got \(got) bytes, expected \(want) — discarded. Download it again."
+            case .checksumMismatch(let f):
+                return "\(f): SHA-256 check failed — the download is damaged and was removed. Download it again."
             case .transport(let m): return m
             }
         }
@@ -45,7 +51,7 @@ public final class ModelDownloader: @unchecked Sendable {
 
     /// Download (or resume) one catalog entry into the configured roots.
     /// Returns the final on-disk URL. `skipExisting` avoids re-fetching a file
-    /// that is already the correct size.
+    /// that already has the right byte size and SHA-256 checksum.
     @discardableResult
     public func download(_ entry: CatalogEntry,
                          modelsRoot: URL,
@@ -56,11 +62,19 @@ public final class ModelDownloader: @unchecked Sendable {
         let dest = ModelCatalog.localURL(entry, modelsRoot: modelsRoot,
                                          insightfaceRoot: insightfaceRoot)
         let part = dest.appendingPathExtension("part")
-        if skipExisting, isComplete(entry, at: dest) {
-            // A partial left over from an interrupted attempt is now redundant.
-            if fm.fileExists(atPath: part.path) { try? fm.removeItem(at: part) }
-            onProgress(entry.size, entry.size)
-            return dest
+        if skipExisting {
+            if isComplete(entry, at: dest) {
+                // A partial left over from an interrupted attempt is now redundant.
+                if fm.fileExists(atPath: part.path) { try? fm.removeItem(at: part) }
+                onProgress(entry.size, entry.size)
+                return dest
+            }
+            // An existing file that fails the size or SHA-256 check is bad.
+            // Remove it so a fresh copy is fetched instead of kept on disk.
+            if fm.fileExists(atPath: dest.path) {
+                AppLog.line("model: removing damaged \(entry.remotePath) before a fresh download")
+                try? fm.removeItem(at: dest)
+            }
         }
         guard let url = ModelCatalog.downloadURL(entry) else {
             throw DownloadError.badURL(entry.name)
@@ -104,34 +118,51 @@ public final class ModelDownloader: @unchecked Sendable {
         if !fm.fileExists(atPath: part.path) {
             fm.createFile(atPath: part.path, contents: nil)
         }
-        let handle = try FileHandle(forWritingTo: part)
-        defer { try? handle.close() }
-        try handle.seekToEnd()
-
         var received = resumeFrom
-        var buffer = [UInt8]()
-        buffer.reserveCapacity(1 << 20)
-        onProgress(received, total)
-        for try await byte in bytes {
-            try Task.checkCancellation()
-            buffer.append(byte)
-            if buffer.count >= 1 << 20 {
+        do {
+            let handle = try FileHandle(forWritingTo: part)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+
+            var buffer = [UInt8]()
+            buffer.reserveCapacity(1 << 20)
+            onProgress(received, total)
+            for try await byte in bytes {
+                try Task.checkCancellation()
+                buffer.append(byte)
+                if buffer.count >= 1 << 20 {
+                    try handle.write(contentsOf: Data(buffer))
+                    received += Int64(buffer.count)
+                    buffer.removeAll(keepingCapacity: true)
+                    onProgress(received, total)
+                }
+            }
+            if !buffer.isEmpty {
                 try handle.write(contentsOf: Data(buffer))
                 received += Int64(buffer.count)
-                buffer.removeAll(keepingCapacity: true)
                 onProgress(received, total)
             }
+            try handle.synchronize()
         }
-        if !buffer.isEmpty {
-            try handle.write(contentsOf: Data(buffer))
-            received += Int64(buffer.count)
-            onProgress(received, total)
-        }
-        try handle.synchronize()
 
         if entry.size > 0, received != entry.size {
             try? fm.removeItem(at: part)
             throw DownloadError.sizeMismatch(entry.name, received, entry.size)
+        }
+        // Verify the bytes actually match the SHA-256 checksum HuggingFace
+        // stores, not just the byte count. A bad transfer is deleted so the
+        // next attempt starts clean.
+        if let expected = entry.sha256, !expected.isEmpty {
+            guard let actual = ModelIntegrity.sha256(of: part) else {
+                try? fm.removeItem(at: part)
+                throw DownloadError.transport("\(entry.name): couldn't read the downloaded file to check its SHA-256 — discarded. Download it again.")
+            }
+            guard actual.lowercased() == expected.lowercased() else {
+                try? fm.removeItem(at: part)
+                AppLog.line("model: SHA-256 mismatch for \(entry.name): got \(actual), expected \(expected) — removed")
+                throw DownloadError.checksumMismatch(entry.name)
+            }
+            AppLog.line("model: SHA-256 ok \(entry.name)")
         }
         if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
         try fm.moveItem(at: part, to: dest)
@@ -172,11 +203,16 @@ public final class ModelDownloader: @unchecked Sendable {
 
     // MARK: - Helpers
 
-    /// True when the file is present and (when we know the size) byte-exact.
+    /// True when the file is present, byte-exact, and (when the catalog has
+    /// one) its SHA-256 matches the checksum HuggingFace stores.
     public func isComplete(_ entry: CatalogEntry, at url: URL) -> Bool {
         let bytes = InstalledModels.fileBytes(url)
         guard bytes > 0 else { return false }
-        return entry.size <= 0 || bytes == entry.size
+        if entry.size > 0, bytes != entry.size { return false }
+        if let expected = entry.sha256, !expected.isEmpty {
+            return ModelIntegrity.sha256(of: url)?.lowercased() == expected.lowercased()
+        }
+        return true
     }
 
     /// Delete a downloaded file (and any `.part`).

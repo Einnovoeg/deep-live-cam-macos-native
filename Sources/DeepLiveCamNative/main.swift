@@ -418,7 +418,7 @@ private func printCatalog(verbose: Bool) {
     let installed = statuses.filter(\.installed).count
     print("Installed:        \(installed)/\(statuses.count) catalog files "
           + "(repo holds \(ModelCatalog.sizeText(ModelCatalog.totalSize)); "
-          + "\(ModelCatalog.sizeText(usage.catalogInstalledBytes)) verified on disk)")
+          + "\(ModelCatalog.sizeText(usage.catalogInstalledBytes)) present on disk)")
     print("")
     for category in ModelCategory.allCases {
         let rows = statuses.filter { $0.entry.category == category }
@@ -554,7 +554,7 @@ private func printStorage() {
           + "· \(s.insightfaceOrigin.lowercased())")
     print("[storage] total on disk      \(ModelCatalog.sizeText(s.totalBytes)) "
           + "in \(s.totalFiles) files")
-    print("[storage] catalog verified   \(ModelCatalog.sizeText(s.catalogInstalledBytes))")
+    print("[storage] catalog files      \(ModelCatalog.sizeText(s.catalogInstalledBytes))")
     if let free = s.freeBytes {
         print("[storage] free on volume     \(ModelCatalog.sizeText(free))")
     }
@@ -566,17 +566,40 @@ private func printStorage() {
 }
 
 private func verifyCatalog() {
-    var ok = 0, mismatched = 0
+    var verified = 0, sizeBad = 0, hashBad = 0, unreadable = 0, unchecked = 0
     for status in InstalledModels.status() where status.installed {
-        if status.entry.size > 0, status.bytes != status.entry.size {
-            print("[verify] MISMATCH \(status.entry.name): \(status.bytes) != \(status.entry.size)")
-            mismatched += 1
+        let entry = status.entry
+        if entry.size > 0, status.bytes != entry.size {
+            print("[verify] BAD \(entry.name): wrong size \(status.bytes) bytes, "
+                  + "expected \(entry.size) bytes — download again")
+            sizeBad += 1
+            continue
+        }
+        guard let expected = entry.sha256, !expected.isEmpty else {
+            print("[verify] SKIP \(entry.name): no SHA-256 checksum in the catalog (size only)")
+            unchecked += 1
+            continue
+        }
+        guard let actual = ModelIntegrity.sha256(of: status.url) else {
+            print("[verify] BAD \(entry.name): couldn't read the file to check its SHA-256 — download again")
+            unreadable += 1
+            continue
+        }
+        if actual.lowercased() == expected.lowercased() {
+            print("[verify] OK \(entry.name) (\(entry.sizeText), SHA-256 matches)")
+            verified += 1
         } else {
-            ok += 1
+            print("[verify] BAD \(entry.name): SHA-256 mismatch (got \(actual.prefix(12))…, "
+                  + "expected \(expected.prefix(12))…) — download again")
+            hashBad += 1
         }
     }
-    print("[verify] \(ok) complete, \(mismatched) mismatched, "
+    let damaged = sizeBad + hashBad + unreadable
+    print("[verify] \(verified) verified, \(damaged) damaged, \(unchecked) without checksum, "
           + "\(InstalledModels.missing(runnableOnly: true).count) runnable missing")
+    if damaged > 0 {
+        print("[verify] Re-download damaged files with: --download <name> --force")
+    }
 }
 
 let args = Set(CommandLine.arguments.dropFirst())
@@ -681,7 +704,7 @@ if args.contains("--check-foundation") {
       --list-models        show installed .onnx models referenced by the fork
       --catalog [-v]       full HuggingFace catalog with installed status
       --storage            model folder sizes, free space, per-category totals
-      --verify             size-check every installed catalog file
+      --verify             size + SHA-256 check every installed catalog file
       --io <model.onnx>    print a model's input/output names and shapes
       --emap <model.onnx>  dump the InsightFace embedding map + a probe latent
       --download <name> [--dest DIR] [--force]   fetch one catalog file

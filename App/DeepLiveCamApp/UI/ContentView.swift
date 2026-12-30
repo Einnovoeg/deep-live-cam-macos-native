@@ -290,6 +290,24 @@ struct ContentView: View {
         }
     }
 
+    /// The saved file that the preview currently shows. "Show in Finder" is
+    /// offered only for this file, so it never points at an earlier result.
+    private var shownResultURL: URL? {
+        guard let outputURL, !isWorking else { return nil }
+        switch mode {
+        case .live:
+            return nil
+        case .image:
+            // The preview shows a result only while `resultImage` is set;
+            // choosing a new target or source face clears it.
+            return resultImage != nil ? outputURL : nil
+        case .video:
+            // The preview shows "Saved: <file>" only when the job is done.
+            if case .done = job { return outputURL }
+            return nil
+        }
+    }
+
     /// Animated GIF for the preview when the target or result is a GIF.
     private var previewGIFURL: URL? {
         if resultImage != nil {
@@ -446,10 +464,11 @@ struct ContentView: View {
                     .disabled(targetURL == nil || sourceCG == nil || isWorking)
                 if isWorking { Button("Cancel", action: cancelJob) }
             }
-            if let outputURL, !isWorking, mode != .live {
+            if let resultURL = shownResultURL {
                 Button("Show in Finder") {
-                    NSWorkspace.shared.activateFileViewerSelecting([outputURL])
+                    NSWorkspace.shared.activateFileViewerSelecting([resultURL])
                 }
+                .help("Reveal this result in Finder.")
             }
         }
     }
@@ -534,6 +553,7 @@ struct ContentView: View {
         sourceFaceCount = count
         sourceStatus = status
         resultImage = nil
+        outputURL = nil
         if case .done = job { job = .idle }
     }
 
@@ -578,6 +598,7 @@ struct ContentView: View {
         targetURL = url
         targetImage = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
         resultImage = nil
+        outputURL = nil
         job = .idle
     }
 
@@ -605,6 +626,7 @@ struct ContentView: View {
         panel.message = "Select a target video"
         guard panel.runModal() == .OK, let url = panel.url else { return }
         targetURL = url
+        outputURL = nil
         job = .idle
     }
 

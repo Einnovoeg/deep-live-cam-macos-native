@@ -32,6 +32,7 @@ public final class EngineCache: @unchecked Sendable {
             String(settings.sharpness),
             settings.manyFaces ? "many" : "one",
             settings.mouthMask ? "mouth" : "nomouth",
+            settings.faceMask.file ?? "nomask",
         ]
         return parts.joined(separator: "|")
     }

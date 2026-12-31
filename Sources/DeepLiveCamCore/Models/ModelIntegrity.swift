@@ -117,7 +117,8 @@ public enum ModelIntegrity {
                             enhancer: ModelSelection.enhancerModel,
                             upscaler: ModelSelection.upscalerModel,
                             statuses: InstalledModels.status(),
-                            modelsRoot: ModelStore.modelsRoot())
+                            modelsRoot: ModelStore.modelsRoot(),
+                            mask: ModelSelection.faceMask)
     }
 
     /// Testable form of `checkSelectedModels()` with an explicit status list
@@ -125,7 +126,8 @@ public enum ModelIntegrity {
     /// swapper candidate.
     public static func checkSelectedModels(
         swap: String?, enhancer: String?, upscaler: String?,
-        statuses: [InstalledModels.ModelStatus], modelsRoot: URL
+        statuses: [InstalledModels.ModelStatus], modelsRoot: URL,
+        mask: FaceMask = .none
     ) -> SelectedModelCheckResult {
         var problems: [SelectedModelProblem] = []
 
@@ -193,6 +195,9 @@ public enum ModelIntegrity {
         }
         if let status = catalogStatus(enhancer, category: .enhancer) { check(.enhancer, status) }
         if let status = catalogStatus(upscaler, category: .upscaler) { check(.upscaler, status) }
+        if let file = mask.file, let status = catalogStatus(file, category: .matting) {
+            check(.mask, status)
+        }
         return SelectedModelCheckResult(problems: problems)
     }
 }
@@ -206,6 +211,7 @@ public enum SelectedModelRole: String, Sendable, CaseIterable {
     case companion = "Companion file"
     case enhancer = "Enhancer"
     case upscaler = "Upscaler"
+    case mask = "Face mask"
 
     /// Catalog category that holds this role's files.
     public var category: ModelCategory {
@@ -214,6 +220,7 @@ public enum SelectedModelRole: String, Sendable, CaseIterable {
         case .companion: return .analysis
         case .enhancer: return .enhancer
         case .upscaler: return .upscaler
+        case .mask: return .matting
         }
     }
 }

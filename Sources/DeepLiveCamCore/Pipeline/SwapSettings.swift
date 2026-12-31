@@ -13,6 +13,10 @@ public struct SwapSettings: Sendable, Equatable {
     /// identity instead of the point.
     public var facePick: FacePick?
     public var mouthMask: Bool         // cf. globals.mouth_mask
+    /// Optional segmentation mask applied on top of the feathered paste-back.
+    /// Off keeps the old blend; XSeg protects occluders and trims at the face
+    /// edge; MODNet follows the person's portrait outline.
+    public var faceMask: FaceMask
     public var poissonBlend: Bool      // cf. globals.poisson_blend (no native equivalent — feathered paste-back used)
     public var enhancerGFPGAN: Bool    // cf. fp_ui face_enhancer
     public var enhancerGPEN: Bool      // cf. fp_ui face_enhancer_gpen512
@@ -44,6 +48,7 @@ public struct SwapSettings: Sendable, Equatable {
         manyFaces: Bool = false,
         facePick: FacePick? = nil,
         mouthMask: Bool = false,
+        faceMask: FaceMask = .none,
         poissonBlend: Bool = false,
         enhancerGFPGAN: Bool = false,
         enhancerGPEN: Bool = false,
@@ -64,6 +69,7 @@ public struct SwapSettings: Sendable, Equatable {
         self.manyFaces = manyFaces
         self.facePick = facePick
         self.mouthMask = mouthMask
+        self.faceMask = faceMask
         self.poissonBlend = poissonBlend
         self.enhancerGFPGAN = enhancerGFPGAN
         self.enhancerGPEN = enhancerGPEN

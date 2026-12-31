@@ -84,8 +84,8 @@ DESCRIPTIONS = {
     "cscs_arcface_model.onnx": "CSCS ArcFace identity model - companion file used with cscs_256 and cscs_id_adapter.",
     "ghost_arcface_backbone.onnx": "GHOST ArcFace identity backbone.",
     "simswap_arcface_model.onnx": "SimSwap ArcFace identity backbone.",
-    "modnet_photographic_portrait_matting.onnx": "MODNet photographic portrait matting (background removal).",
-    "xseg.onnx": "XSeg face segmentation mask.",
+    "modnet_photographic_portrait_matting.onnx": "MODNet portrait matting - face mask that blends the swap inside the person and keeps the background at hair and shoulder edges.",
+    "xseg.onnx": "XSeg face segmentation - face mask that keeps hair, glasses and hands in front of the face.",
     "ghost2/segformer_B5_ce.onnx": "SegFormer-B5 segmentation model (GHOST pipeline).",
     "rife.onnx": "RIFE frame interpolation - smooth low-fps video.",
     "best_unet_model.onnx": "Experimental U-Net model.",
@@ -163,6 +163,9 @@ def support(path: str, cat: str, kind: str) -> str:
         return "supported"
     # CSCS companion files are run by the app when cscs_256 is selected.
     if path in ("cscs_arcface_model.onnx", "cscs_id_adapter.onnx"):
+        return "supported"
+    # Segmentation masks the app runs for cleaner swap edges.
+    if path in ("modnet_photographic_portrait_matting.onnx", "xseg.onnx"):
         return "supported"
     return "downloadOnly"
 

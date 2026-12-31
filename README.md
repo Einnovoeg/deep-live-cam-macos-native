@@ -19,19 +19,21 @@ there is no Python runtime inside the app bundle.
   stays responsive on slower hardware.
 - **Image mode** — swap a source face onto a target photo (PNG, JPEG, BMP,
   HEIC), with one-click *Swap source & target*.
-- **Batch mode** — add several target photos/GIFs at once (*Add images…*) or
-  add the supported images in a folder (*Add folder…*; files whose names
-  contain `_swapped_` are skipped so a folder re-run does not swap earlier
-  results), then press
-  *Swap Images* to run them all with the same source face, swapper, enhancer,
-  and upscaler. Each result is saved beside its target with the same
-  model-tagged name and save counter (for example
+- **Batch mode** — add several target photos, GIFs and videos
+  (MP4/MOV/M4V) at once (*Add files…*) or add every supported file in a
+  folder (*Add folder…*). Turn on **Include subfolders** to scan every
+  subfolder too; hidden files, package contents, symlinks and files whose
+  names contain `_swapped_` are skipped, so a folder re-run does not swap
+  earlier results. Then press *Swap Files* to run them all with the same
+  source face, swapper, enhancer, and upscaler. Each result is saved beside
+  its target with the same model-tagged name and save counter (for example
   `photo_swapped_inswapper_128_GFPGANv1.4.png`, then `_2.png` on the next
-  run). The list shows the queue order and the saved count, and *Show in
-  Finder* reveals the saved results. GIF targets use the GIF pipeline (frame
-  by frame; the upscaler applies to still photos). Unreadable files are
-  logged and skipped, and the status line names them, so the rest of the
-  batch finishes.
+  run). Videos use the batch's video settings (keep audio, keep frame rate,
+  H.264/HEVC, bitrate) and are saved as `.mp4`; GIFs use the GIF pipeline
+  (frame by frame). The upscaler applies to still photos only. The list shows
+  the queue order and saved count, and *Show in Finder* reveals the saved
+  results. Unreadable files are logged and skipped, and the status line names
+  them, so the rest of the batch finishes.
 - **Pick the face to swap** — when the target photo, GIF preview or video
   poster frame has more than one face, the preview shows a numbered box on
   each face. Click a face box to swap only that face; click it again to go
@@ -77,6 +79,15 @@ there is no Python runtime inside the app bundle.
 - **Face masking — Forehead** — ported from upstream 2.2: keep more of the
   target's original hairline and forehead (0% = full swap, 100% = fades in at
   the eyebrows).
+- **Segmentation face mask (XSeg / MODNet)** — download `xseg.onnx` or
+  `modnet_photographic_portrait_matting.onnx` from the *Segmentation & matting*
+  category in the Model Manager, then pick **XSeg** or **MODNet** under
+  **Face mask** in the sidebar (or in the Model Manager's engine pickers).
+  **XSeg** cuts the swap at the face edge and keeps hair, hands and glasses
+  that cover the face. **MODNet** keeps the background outside the person's
+  hair and shoulder outline. The mask also limits the enhancer, so protected
+  pixels keep the original target. **Off** keeps the previous feathered blend.
+  Both masks run on the CPU and add about 1–2 seconds per face.
 - **Enhancement** — optional GFPGAN / GPEN face enhancer and Real-ESRGAN /
   4x-UltraSharp whole-image upscaler (image output). The upscaler runs in
   small overlapping fixed-size tiles with progress and Cancel support: fixed
@@ -100,9 +111,10 @@ there is no Python runtime inside the app bundle.
   Network, firewall and DNS errors show plain guidance (for example, allow
   Deep Live Cam in LuLu), and the *Download again* / *Download* button stays
   ready for a retry. At app startup the selected catalog swap (plus its two
-  companion files when it is a CSCS swapper), enhancer and upscaler files are
-  checked in the background against their SHA-256; if one is missing, empty,
-  damaged or the wrong size, a red warning above the preview shows the clear
+  companion files when it is a CSCS swapper), enhancer, upscaler and face mask
+  files are checked in the background against their SHA-256; if one is
+  missing, empty, damaged or the wrong size, a red warning above the preview
+  shows the clear
   download-again message, with a button that opens the Model Manager so you
   can download it again. When the Model Manager opens (and
   when you press *Verify checksums*) it checks installed files in the
@@ -118,15 +130,23 @@ there is no Python runtime inside the app bundle.
   directly from the sidebar; picks persist across launches. A stale saved pick
   that is not a face-swap model (for example a CSCS companion file) is ignored
   and the app falls back to the automatic choice.
-- **Draft controls** — many-faces, mouth mask, opacity, sharpness.
+- **Draft controls** — many-faces, mouth mask, face mask (Off / XSeg / MODNet),
+  opacity, sharpness.
 
 ## What does not work yet / needs work
 
 Honest list — help is welcome on any of these:
 
-- **Animation / segmentation models** (LivePortrait, GHOST, MODNet, XSeg, RIFE,
-  SAM2) can be downloaded from the catalog but no native runtime drives them
-  yet; they are tagged *download-only*.
+- **Animation / other segmentation models** (LivePortrait, GHOST,
+  SegFormer-B5, RIFE, SAM2) can be downloaded from the catalog but no native
+  runtime drives them yet; they are tagged *download-only*. MODNet and XSeg
+  are now supported and tagged runnable.
+- **Segmentation face masks** are computed per frame on the CPU, so a video
+  with a mask is slower (about 1–2 seconds for each face in each frame). XSeg
+  protects hair, hands and glasses that cover the face, but thin or fast-moving
+  objects can be missed. MODNet follows the person's hair and shoulder outline;
+  it does not keep hands or glasses that lie on the face. Help with faster or
+  more accurate masking is welcome.
 - **`map-faces` clustering UI** from the Python app is not ported.
 - **Poisson blending** is not ported (no native seamless clone); the app uses
   feathered paste-back instead.
@@ -148,10 +168,12 @@ Honest list — help is welcome on any of these:
   reproduced.
 - **Model update check** downloads new `.onnx` files; non-ONNX upstream files
   are listed but not downloadable from the app.
-- **Batch mode limits**: the folder scan is not recursive (subfolders are
-  skipped) and it skips files whose names contain `_swapped_` (earlier swap
-  results; files picked one by one with *Add images…* are still added), batch
-  handles images and GIFs only (not videos), and GIF targets are not upscaled.
+- **Batch mode limits**: *Include subfolders* skips hidden folders, package
+  contents and symlinks, and the scan skips files whose names contain
+  `_swapped_` (earlier swap results; files picked one by one with *Add
+  files…* are still added). Batch videos are always saved as `.mp4`, and
+  GIFs and videos are not upscaled. Suggestions for more batch options are
+  welcome.
 - **Picked-face tracking** uses the face-recognition embedding, not a full
   body or re-identification model. It pauses when the picked person turns far
   away, is heavily blurred or is hidden, and resumes when their face matches
@@ -271,11 +293,13 @@ Sources/DeepLiveCamCore/
     AsyncLiveSwapper.swift          Off-loop live swapping (upstream 2.2)
     MediaJobs.swift                 Image + video (AVFoundation) pipeline
     GIFProcessor.swift              Animated GIF decode / swap / encode
+    FaceSegmentation.swift          XSeg / MODNet face mask loading and mattes
     OutputNaming.swift              Model-tagged, no-overwrite output file names
-    BatchImages.swift               Batch folder scan, queue merging, per-file processing
+    BatchImages.swift               Batch folder scan (optional subfolders), queue
+                                    merging, per-file photos/GIFs/videos processing
     ImageLoading.swift              EXIF-corrected CGImage baking (shared by all image jobs)
     EngineCache.swift               Warm engine reuse for repeat jobs
-    SwapSettings.swift              Swap options (incl. forehead mask)
+    SwapSettings.swift              Swap options (incl. forehead and face mask)
   Models/                           Catalog, ModelStore, ModelSelection, Downloads,
                                     ModelIntegrity (SHA-256), InstalledModels,
                                     ModelCatalogUpdates
@@ -343,6 +367,10 @@ Third-party credits:
   `cscs_arcface_model.onnx` and `cscs_id_adapter.onnx` files are run as
   published in the upstream HuggingFace repository. The CSCS authors state
   academic / non-commercial research use only.
+- **XSeg** — DeepFaceLab face segmentation (GPL-3.0); **MODNet** — «MODNet:
+  Real-Time Trimap-Free Portrait Matting via Objective Decomposition» by Ke et
+  al. (Apache-2.0). Both files are downloaded from the upstream HuggingFace
+  collection; their own licenses apply.
 - **Apple frameworks** — Vision, AVFoundation, CoreML, CoreImage, SwiftUI.
 
 If you believe credit is missing or a license term is not met, please open an

@@ -147,6 +147,9 @@ public enum ModelCatalogUpdates {
         } else if lower.contains("esrgan") || lower.contains("ultrasharp") {
             category = .upscaler
             support = .supported
+        } else if lower.contains("xseg") || lower.contains("modnet") {
+            category = .matting
+            support = .supported
         } else if lower.contains("w600k") || lower.contains("det_10g")
                     || lower.contains("2d106") || lower.contains("1k3d68")
                     || lower.contains("genderage") || lower.contains("arcface") {

@@ -107,8 +107,10 @@ struct ContentView: View {
     @State private var pickedFaceIndex: Int?
     /// Token that drops stale async face detection results for an old target.
     @State private var targetAnalysisID = UUID()
-    /// Batch queue: target photos and GIFs picked one by one or from a folder.
+    /// Batch queue: target photos, GIFs and videos picked one by one or from a folder.
     @State private var batchTargets: [URL] = []
+    /// When on, Add folder scans subfolders too (off keeps the direct folder only).
+    @State private var includeSubfolders = false
     /// Files saved by the latest finished batch run (for "Show in Finder").
     @State private var batchResults: [URL] = []
 
@@ -218,6 +220,22 @@ struct ContentView: View {
                         .help("Swap every detected face. When off, click a face in the target preview to swap only that face; otherwise the largest face is used.")
                     Toggle("Mouth mask", isOn: $settings.mouthMask)
                         .help("Keep the target's original mouth region for natural mouth movement.")
+                    Picker("Face mask", selection: $settings.faceMask) {
+                        ForEach(FaceMask.allCases) { mask in
+                            Text(mask.title).tag(mask)
+                        }
+                    }
+                    .onChange(of: settings.faceMask) { _, value in
+                        guard modelsLoaded else { return }
+                        ModelSelection.faceMask = value
+                        checkSelectedModels()
+                    }
+                    .help("Choose a segmentation mask for cleaner edges. XSeg keeps hair, hands and glasses in front of the face. MODNet keeps the background outside the person's outline. Download either mask in the Model Manager.")
+                    Text(settings.faceMask == .none
+                         ? "Optional: download XSeg or MODNet in the Model Manager."
+                         : settings.faceMask.detail)
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     Slider(value: Binding(get: { settings.opacity }, set: { settings.opacity = $0 }),
                            in: 0...1) { Text("Opacity") }
                         .help("Blend the swapped face with the original. 1.0 is fully swapped.")
@@ -524,7 +542,7 @@ struct ContentView: View {
         case .batch:
             if batchTargets.isEmpty {
                 emptyPreview(icon: "photo.stack",
-                             text: "Add photos or a folder to begin.")
+                             text: "Add photos, GIFs, videos or a folder to begin.")
             } else {
                 batchPreview
             }
@@ -537,8 +555,8 @@ struct ContentView: View {
             HStack(spacing: 8) {
                 Image(systemName: "photo.stack").foregroundStyle(.secondary)
                 Text(batchTargets.count == 1
-                     ? "1 image in the batch"
-                     : "\(batchTargets.count) images in the batch")
+                     ? "1 file in the batch"
+                     : "\(batchTargets.count) files in the batch")
                     .font(.headline)
                 Spacer()
                 if !batchResults.isEmpty, !isWorking {
@@ -554,7 +572,8 @@ struct ContentView: View {
                             Text("\(item.offset + 1).")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
-                            Image(systemName: GIFProcessor.isGIF(url) ? "film" : "photo")
+                            Image(systemName: BatchImages.isVideo(url) ? "video"
+                                  : (GIFProcessor.isGIF(url) ? "film" : "photo"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Text(url.lastPathComponent)
@@ -677,25 +696,30 @@ struct ContentView: View {
                     .help("Swap the source face onto every frame of the target video (only the face picked in the preview when one is picked).")
                 if isWorking { Button("Cancel", action: cancelJob).help("Stop the current job.") }
             case .batch:
-                Button("Add images…", action: chooseBatchImages)
+                Button("Add files…", action: chooseBatchImages)
                     .disabled(isWorking)
-                    .help("Pick one or more target photos or GIFs for the batch.")
+                    .help("Pick one or more target photos, GIFs or videos for the batch.")
                 Button("Add folder…", action: chooseBatchFolder)
                     .disabled(isWorking)
-                    .help("Add supported images in a folder (not its subfolders). "
-                          + "Files with _swapped_ in the name are skipped.")
+                    .help(includeSubfolders
+                          ? "Add supported photos, GIFs and videos in this folder and all its subfolders. Files with `_swapped_` in the name are skipped."
+                          : "Add supported photos, GIFs and videos directly in this folder. Turn on Include subfolders to scan subfolders too. Files with `_swapped_` in the name are skipped.")
+                Toggle("Include subfolders", isOn: $includeSubfolders)
+                    .toggleStyle(.checkbox)
+                    .disabled(isWorking)
+                    .help("When on, Add folder scans every subfolder inside the chosen folder and adds supported photos, GIFs and videos from all levels.")
                 if !batchTargets.isEmpty {
                     Button("Clear") { resetTarget() }
                         .disabled(isWorking)
                         .help("Remove all targets from the batch.")
                 }
-                Button("Swap Images") { runBatchJob() }
+                Button("Swap Files") { runBatchJob() }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                     .disabled(batchTargets.isEmpty || sourceCG == nil || isWorking)
-                    .help("Swap the source face onto every target in the batch "
+                    .help("Swap the source face onto every photo, GIF and video in the batch "
                           + "with the current swapper, enhancer, upscaler, and options. "
-                          + "GIF targets are not upscaled.")
+                          + "GIFs and videos are not upscaled.")
                 if isWorking { Button("Cancel", action: cancelJob)
                     .help("Stop the batch after the current step.") }
             }
@@ -1219,33 +1243,41 @@ struct ContentView: View {
 
     // MARK: - Batch image job
 
-    /// Pick several target photos/GIFs at once and add them to the batch.
+    /// Pick several target photos, GIFs or videos at once and add them to the
+    /// batch.
     private func chooseBatchImages() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.png, .jpeg, .bmp, .heic, .gif]
+        panel.allowedContentTypes = [.png, .jpeg, .bmp, .heic, .gif,
+                                     .mpeg4Movie, .movie, .video]
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
-        panel.message = "Select target images"
+        panel.message = "Select target photos, GIFs or videos"
         guard panel.runModal() == .OK else { return }
         addBatchTargets(panel.urls)
     }
 
-    /// Add supported images directly inside a chosen folder, except files
-    /// whose names contain `_swapped_` (earlier app results).
+    /// Add supported photos, GIFs and videos inside a chosen folder, except
+    /// files whose names contain `_swapped_` (earlier app results). With
+    /// Include subfolders on, every subfolder is scanned too.
     private func chooseBatchFolder() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = false
-        panel.message = "Select a folder of target images"
+        panel.message = includeSubfolders
+            ? "Select a folder (subfolders included)"
+            : "Select a folder of target files"
         guard panel.runModal() == .OK, let folder = panel.url else { return }
-        let files = BatchImages.imageFiles(in: folder)
+        let files = BatchImages.targetFiles(in: folder,
+                                            includeSubfolders: includeSubfolders)
         guard !files.isEmpty else {
             batchResults = []
-            job = .failed(message: "No new target images in that folder "
-                          + "(files with _swapped_ in the name are skipped).")
+            let whereText = includeSubfolders
+                ? "that folder or its subfolders" : "that folder"
+            job = .failed(message: "No new target files in \(whereText) "
+                          + "(files with `_swapped_` in the name are skipped).")
             return
         }
         addBatchTargets(files)
@@ -1262,10 +1294,12 @@ struct ContentView: View {
         job = .idle
     }
 
-    /// Swap every queued target with the same source face, swapper, enhancer,
-    /// and upscaler. Each file is saved beside its target with its own
-    /// model-tagged name and save counter. A file that cannot be read or saved
-    /// is logged and skipped; the rest of the batch still runs.
+    /// Swap every queued photo, GIF and video with the same source face,
+    /// swapper, enhancer, and upscaler. Each file is saved beside its target
+    /// with its own model-tagged name and save counter. A file that cannot be
+    /// read or saved is logged and skipped; the rest of the batch still runs.
+    /// Videos use the batch's video settings (audio, frame rate, codec,
+    /// bitrate); GIFs and videos are not upscaled.
     private func runBatchJob() {
         guard let sourceCG, !batchTargets.isEmpty else { return }
         let targets = batchTargets
@@ -1395,6 +1429,7 @@ struct ContentView: View {
         swapperOptions = InstalledModels.status()
             .filter { $0.installed && $0.entry.category == .swap && $0.entry.isRunnable }
             .map(\.entry)
+        settings.faceMask = ModelSelection.faceMask
         missingCompanions = swapperPick.isEmpty
             ? [] : InstalledModels.missingCompanions(for: swapperPick)
         modelsLoaded = true
@@ -1529,6 +1564,7 @@ final class SwapSettingsViewModel {
     var opacity: Float = 1.0
     var manyFaces = false
     var mouthMask = false
+    var faceMask: FaceMask = .none
     var poissonBlend = false
     var enhancerGFPGAN = false
     var enhancerGPEN = false
@@ -1546,6 +1582,7 @@ final class SwapSettingsViewModel {
         // Persisted picks from the Model Manager win over the legacy toggles.
         ModelSelection.apply(to: SwapSettings(
             opacity: opacity, manyFaces: manyFaces, mouthMask: mouthMask,
+            faceMask: faceMask,
             poissonBlend: poissonBlend,
             enhancerGFPGAN: enhancerGFPGAN, enhancerGPEN: enhancerGPEN,
             enhancerGPEN256: enhancerGPEN256,

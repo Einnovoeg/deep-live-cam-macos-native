@@ -6,6 +6,7 @@ public enum ModelSelection {
     private static let swapKey = "DeepLiveCam.swapModel"
     private static let enhancerKey = "DeepLiveCam.enhancerModel"
     private static let upscalerKey = "DeepLiveCam.upscalerModel"
+    private static let faceMaskKey = "DeepLiveCam.faceMask"
 
     private static var defaults: UserDefaults { .standard }
 
@@ -31,12 +32,24 @@ public enum ModelSelection {
         set { defaults.set(newValue, forKey: upscalerKey) }
     }
 
+    /// Segmentation mask model pick. Missing or unknown values fall back to
+    /// off, so older saved preferences keep the previous blend.
+    public static var faceMask: FaceMask {
+        get {
+            guard let raw = defaults.string(forKey: faceMaskKey),
+                  let mask = FaceMask(rawValue: raw) else { return .none }
+            return mask
+        }
+        set { defaults.set(newValue.rawValue, forKey: faceMaskKey) }
+    }
+
     /// Apply the persisted picks on top of a settings value.
     public static func apply(to settings: SwapSettings) -> SwapSettings {
         var copy = settings
         copy.swapModel = swapModel
         copy.enhancerModel = enhancerModel
         copy.upscalerModel = upscalerModel
+        copy.faceMask = faceMask
         return copy
     }
 }

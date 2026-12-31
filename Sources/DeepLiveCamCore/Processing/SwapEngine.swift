@@ -77,6 +77,8 @@ public final class SwapEngine: @unchecked Sendable {
     /// Upscalers run on the CPU EP (tiled): dynamic-shape CoreML compilation
     /// is what made the app freeze when an upscaler was selected.
     private var upscalerSessions: [String: (session: OrtSession, info: IOInfo)] = [:]
+    /// Optional segmentation mask session (XSeg or MODNet), nil when off.
+    private let segmenter: FaceSegmenter?
     public let settings: SwapSettings
     private let modelsDir: URL
     private let insightDir: URL
@@ -189,10 +191,16 @@ public final class SwapEngine: @unchecked Sendable {
             arcBackend = arcPair.1
         }
 
+        if settings.faceMask != .none {
+            segmenter = try FaceSegmenter(modelsDir: modelsDir, kind: settings.faceMask)
+        } else {
+            segmenter = nil
+        }
         AppLog.line("engine init: swap=\(swapModelName) [\(swapBackend.rawValue)] "
             + "size=\(swapSize) \(info.summary) arcface=[\(arcBackend.rawValue)] "
             + "cscs=\(cscs) hyperswap=\(hyper) "
-            + "emap=\(embeddingMap.map { "\($0.rows)x\($0.columns)" } ?? "none")")
+            + "emap=\(embeddingMap.map { "\($0.rows)x\($0.columns)" } ?? "none") "
+            + "mask=\(settings.faceMask.rawValue.isEmpty ? "off" : settings.faceMask.rawValue)")
     }
 
     /// InsightFace `INSwapper.get`: the swapper does **not** consume the raw
@@ -602,10 +610,21 @@ public final class SwapEngine: @unchecked Sendable {
             guard let mOut = FaceAligner.alignTransform(fivePoints: job.kps,
                                                         template: template,
                                                         size: CGFloat(outN)) else { continue }
+            // Segmentation mask from the original target: 1 where the swap
+            // shows, 0 where the hair, hands, glasses or background behind
+            // them must stay unchanged.
+            let maskLayer: FaceMaskLayer?
+            if let segmenter {
+                let originalRGB = RGB(pixels: original, width: rgb.width, height: rgb.height)
+                maskLayer = try segmenter.layer(target: originalRGB, fivePoints: job.kps)
+            } else {
+                maskLayer = nil
+            }
             Self.pasteBack(target: &rgb.pixels, width: rgb.width, height: rgb.height,
-                           fake: fake, size: outN, matrix: mOut, forehead: job.forehead)
+                           fake: fake, size: outN, matrix: mOut, forehead: job.forehead,
+                           mask: maskLayer)
             if settings.resolvedEnhancerModel != nil {
-                enhanceFace(rgb: &rgb, kps: job.kps)
+                enhanceFace(rgb: &rgb, kps: job.kps, mask: maskLayer)
             }
             if let mouth = job.mouth {
                 restoreMouthBox(rgb: &rgb, original: original, box: mouth)
@@ -764,7 +783,7 @@ public final class SwapEngine: @unchecked Sendable {
 
     /// Enhancer run driven by the selected model's own signature: works for
     /// GPEN-BFR-256/512, gfpgan-1024 and GFPGANv1.4 without size hard-coding.
-    private func enhanceFace(rgb: inout RGB, kps: [CGPoint]) {
+    private func enhanceFace(rgb: inout RGB, kps: [CGPoint], mask: FaceMaskLayer? = nil) {
         guard let file = settings.resolvedEnhancerModel, kps.count == 5,
               let session = try? enhancerSession(file: file),
               let info = try? session.ioInfo(),
@@ -789,7 +808,7 @@ public final class SwapEngine: @unchecked Sendable {
         guard let mOut = FaceAligner.alignTransform(fivePoints: kps, template: kind,
                                                     size: CGFloat(outN)) else { return }
         Self.pasteBack(target: &rgb.pixels, width: rgb.width, height: rgb.height,
-                       fake: denorm, size: outN, matrix: mOut)
+                       fake: denorm, size: outN, matrix: mOut, mask: mask)
     }
 
     /// Lazily-built enhancer sessions (all run on the CoreML EP when available).
@@ -955,7 +974,8 @@ public final class SwapEngine: @unchecked Sendable {
     /// Paste the swapped crop into the target (cf. _fast_paste_back).
     static func pasteBack(target: inout [UInt8], width w: Int, height h: Int,
                           fake: [Float], size n: Int, matrix m: CGAffineTransform,
-                          forehead: (start: Int, end: Int)? = nil) {
+                          forehead: (start: Int, end: Int)? = nil,
+                          mask: FaceMaskLayer? = nil) {
         let alpha = softAlpha(size: n)
         let corners = [CGPoint(x: 0, y: 0), CGPoint(x: n, y: 0),
                        CGPoint(x: n, y: n), CGPoint(x: 0, y: n)].map { $0.applying(m.inverted()) }
@@ -976,6 +996,9 @@ public final class SwapEngine: @unchecked Sendable {
                     if y < forehead.end {
                         al *= Float(y - forehead.start) / Float(max(1, forehead.end - forehead.start))
                     }
+                }
+                if let mask {
+                    al *= mask.foreground(x: x, y: y)
                 }
                 guard al > 0 else { continue }
                 for c in 0..<3 {

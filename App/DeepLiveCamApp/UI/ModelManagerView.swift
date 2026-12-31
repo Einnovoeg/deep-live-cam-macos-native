@@ -946,6 +946,30 @@ struct ModelManagerView: View {
                 Text("Runs on the finished image only — far too slow for live or video.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Section("Face mask") {
+                Picker("Model", selection: faceMaskBinding) {
+                    Text("Off").tag(FaceMask.none)
+                    ForEach(installedRunnable(.matting), id: \.id) { entry in
+                        if let mask = FaceMask(rawValue: entry.name) {
+                            Text(mask.title).tag(mask)
+                        }
+                    }
+                    // Keep a selected mask that is not installed visible so
+                    // the picker never shows an empty value; the row above
+                    // has the Download button for it.
+                    if ModelSelection.faceMask != .none,
+                       !installedRunnable(.matting).contains(where: {
+                           $0.name == ModelSelection.faceMask.rawValue
+                       }) {
+                        Text("\(ModelSelection.faceMask.title) (not installed)")
+                            .tag(ModelSelection.faceMask)
+                    }
+                }
+                .help("Choose an installed face mask for cleaner edges, or Off. XSeg keeps hair, hands and glasses in front of the face. MODNet keeps the background outside the person's outline.")
+                Text(ModelSelection.faceMask.detail)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Section("Where models are read from") {
                 Text(model.modelsRootPath).font(.caption.monospaced()).textSelection(.enabled)
                 Text(model.insightfaceRootPath).font(.caption.monospaced()).textSelection(.enabled)
@@ -975,5 +999,10 @@ struct ModelManagerView: View {
         Binding(
             get: { ModelSelection.upscalerModel ?? "" },
             set: { ModelSelection.upscalerModel = $0.isEmpty ? nil : $0 })
+    }
+    private var faceMaskBinding: Binding<FaceMask> {
+        Binding(
+            get: { ModelSelection.faceMask },
+            set: { ModelSelection.faceMask = $0 })
     }
 }

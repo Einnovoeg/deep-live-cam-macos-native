@@ -2,60 +2,107 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// Helpers for batch image swapping: folder scanning, queue merging, and
+/// Helpers for batch media swapping: folder scanning, queue merging, and
 /// per-file processing.
 ///
-/// Batch jobs run the same `SwapEngine` pipeline as single image jobs (swap,
-/// enhancer, forehead mask, and whole-image upscaler) and save each result
-/// beside its target with the shared `OutputNaming` rule. Every saved file
-/// therefore gets the model tags and the `_2`, `_3`, … counter when a name is
-/// already taken, just like a single image save.
+/// Batch jobs run the same pipelines as single-file jobs:
+/// - still photos: swap → enhancer → optional upscaler, saved as PNG beside
+///   the target;
+/// - GIFs: `GIFProcessor` swaps every frame, saved as GIF beside the target;
+/// - videos (MP4, MOV, M4V): `VideoProcessor` swaps every frame and keeps
+///   audio/frame rate per the batch settings, saved as MP4 beside the target.
+///
+/// Every saved file gets the shared `OutputNaming` model tags and the `_2`,
+/// `_3`, … counter when a name is already taken, just like single-file saves.
 public enum BatchImages {
-    /// Image file extensions the batch accepts: still photos and GIFs.
-    /// GIFs go through `GIFProcessor` (frame by frame), the same as single
-    /// image jobs.
-    public static let supportedExtensions: Set<String> = [
+    /// Still-image and animated-GIF extensions the batch accepts.
+    public static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "bmp", "heic", "gif",
     ]
 
-    /// Supported image files directly inside `folder`, sorted like Finder
-    /// (natural order by file name). Hidden files, subfolders, other file
-    /// types, and earlier swap results are skipped. The scan is not recursive,
-    /// so images inside subfolders stay out of the batch.
+    /// Video extensions the batch accepts. AVFoundation reads these formats;
+    /// output is always MP4 (H.264 or HEVC per the video settings).
+    public static let videoExtensions: Set<String> = ["mp4", "mov", "m4v"]
+
+    /// Every file extension the batch accepts: photos, GIFs and videos.
+    public static let supportedExtensions = imageExtensions.union(videoExtensions)
+
+    /// True when `url` is a video file the batch processes with AVFoundation.
+    public static func isVideo(_ url: URL) -> Bool {
+        videoExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    private static func isCandidate(_ url: URL) -> Bool {
+        guard supportedExtensions.contains(url.pathExtension.lowercased()) else {
+            return false
+        }
+        // Earlier app outputs are named `<target>_swapped_<model>...`. Skip
+        // them so adding the folder again only adds real targets.
+        return !OutputNaming.isSavedResultName(url.lastPathComponent)
+    }
+
+    /// Supported photos, GIFs and videos in `folder`, sorted like Finder
+    /// (natural order by name). Hidden files and other file types are skipped.
     ///
-    /// A file whose name contains `_swapped_` (ignoring case) is treated as an
-    /// earlier app result, for example `photo_swapped_cscs_256.png`. Skipping
-    /// those names lets a user add the same folder again without re-swapping
-    /// the previous outputs. Files chosen by hand with *Add images…* are not
-    /// filtered here.
-    public static func imageFiles(in folder: URL) -> [URL] {
+    /// When `includeSubfolders` is true, the scan also walks every subfolder
+    /// (hidden folders and packages are skipped, symlinks are not followed so
+    /// a link cannot cause a loop) and sorts by each file's relative path.
+    /// Earlier swap results are skipped at every level so a folder can be
+    /// added again after a run. Files chosen by hand with *Add files…* are
+    /// not filtered here.
+    public static func targetFiles(in folder: URL, includeSubfolders: Bool = false) -> [URL] {
+        includeSubfolders ? recursiveTargetFiles(in: folder) : directTargetFiles(in: folder)
+    }
+
+    /// Files directly inside `folder`, without descending into subfolders.
+    private static func directTargetFiles(in folder: URL) -> [URL] {
         let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
         guard let items = try? fm.contentsOfDirectory(
-            at: folder, includingPropertiesForKeys: [.isRegularFileKey],
+            at: folder, includingPropertiesForKeys: Array(keys),
             options: [.skipsHiddenFiles]) else { return [] }
         return items.filter { url in
-            guard supportedExtensions.contains(url.pathExtension.lowercased()) else {
-                return false
-            }
-            // Earlier app outputs are named `<target>_swapped_<model>...`.
-            // Skip them so adding the folder again only adds real targets.
-            guard !OutputNaming.isSavedResultName(url.lastPathComponent) else {
-                return false
-            }
-            // Folders named like images (for example `album.png/`) are not
-            // targets; only regular files go into the batch.
-            let regular = try? url.resourceValues(forKeys: [.isRegularFileKey])
-                .isRegularFile
-            return regular == true
+            guard isCandidate(url) else { return false }
+            // Folders named like images (for example `album.png/`) and
+            // symlinks are not targets; only regular files go into the batch.
+            let values = try? url.resourceValues(forKeys: keys)
+            return values?.isRegularFile == true && values?.isSymbolicLink != true
         }.sorted {
             $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent)
                 == .orderedAscending
         }
     }
 
+    /// Files inside `folder` and all of its subfolders. Symlinks are skipped so
+    /// the walk always ends; hidden entries and package contents are skipped.
+    private static func recursiveTargetFiles(in folder: URL) -> [URL] {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
+        guard let enumerator = fm.enumerator(
+            at: folder, includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { return [] }
+        let rootPath = folder.standardizedFileURL.path
+        var found: [(url: URL, relativePath: String)] = []
+        for case let url as URL in enumerator {
+            guard let values = try? url.resourceValues(forKeys: keys),
+                  values.isSymbolicLink != true,
+                  values.isRegularFile == true,
+                  isCandidate(url) else { continue }
+            let path = url.standardizedFileURL.path
+            let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+            let relative = path.hasPrefix(prefix)
+                ? String(path.dropFirst(prefix.count))
+                : url.lastPathComponent
+            found.append((url, relative))
+        }
+        return found.sorted {
+            $0.relativePath.localizedStandardCompare($1.relativePath) == .orderedAscending
+        }.map(\.url)
+    }
+
     /// Add `urls` to an existing batch queue. Files already queued (same
     /// standardised path) are skipped, the existing order is kept, and only
-    /// files with a supported image extension are added.
+    /// files with a supported photo, GIF or video extension are added.
     public static func merge(existing: [URL], adding urls: [URL]) -> [URL] {
         var result = existing
         var seen = Set(existing.map { $0.standardizedFileURL.path })
@@ -91,6 +138,10 @@ public enum BatchImageProcessor {
     /// Swap one batch target and save the result beside the target with the
     /// shared model-tagged name and save counter (`OutputNaming`).
     ///
+    /// - Videos (MP4, MOV, M4V) run through `VideoProcessor` with the batch's
+    ///   video settings (`keepAudio`, `keepFPS`, `useHEVC`, bitrate, face
+    ///   pick) and reserve an `.mp4` name chosen by `engine.outputModelNames()`.
+    ///   The upscaler is not applied to videos, same as single video jobs.
     /// - GIF targets run through `GIFProcessor` (every frame) and reserve a
     ///   `.gif` name chosen by `engine.outputModelNames()`.
     /// - Still photos run swap → enhancer → optional tiled upscaler, the same
@@ -105,6 +156,37 @@ public enum BatchImageProcessor {
         settings: SwapSettings,
         onProgress: @escaping @Sendable (Double, String) -> Void
     ) async throws -> URL {
+        if BatchImages.isVideo(target) {
+            onProgress(0.05, "Loading video…")
+            let outURL = try reserveOutput(for: target, ext: "mp4",
+                                           models: engine.outputModelNames())
+            let processor = VideoProcessor()
+            do {
+                // Tie Swift task cancellation (the batch Cancel button) to the
+                // video processor's own flag, so a long video stops promptly
+                // and the reserved output is removed below.
+                let out = try await withTaskCancellationHandler {
+                    try await processor.process(
+                        input: target, output: outURL,
+                        sourceEmbedding: sourceEmbedding, engine: engine,
+                        settings: settings
+                    ) { fraction in
+                        onProgress(0.1 + fraction * 0.85,
+                                   "Swapping video frames… \(Int(fraction * 100))%")
+                    }
+                } onCancel: {
+                    processor.cancel()
+                }
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: outURL)
+                    throw CancellationError()
+                }
+                return out
+            } catch {
+                try? FileManager.default.removeItem(at: outURL)
+                throw error
+            }
+        }
         if GIFProcessor.isGIF(target) {
             onProgress(0.05, "Loading GIF…")
             let outURL = try reserveOutput(for: target, ext: "gif",

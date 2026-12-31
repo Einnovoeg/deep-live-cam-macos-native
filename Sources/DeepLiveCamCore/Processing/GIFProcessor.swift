@@ -79,6 +79,12 @@ public enum GIFProcessor {
     /// `outputURL`. `onProgress` gets 0…1. Returns the written file URL.
     /// The caller owns the name and must choose a path that is safe to write
     /// (the app uses `OutputNaming` for a unique, model-tagged name).
+    ///
+    /// When a face is picked (through `facePick` or `engine.settings`), one
+    /// `PickedFaceTracker` is created for the animation. The first frame uses
+    /// the clicked point to lock onto the person; later frames follow that
+    /// person's identity embedding, so the swap stays on the same face when
+    /// people move or cross between frames.
     public static func process(targetURL: URL, outputURL: URL,
                                sourceEmbedding: [Float],
                                engine: SwapEngine,
@@ -87,10 +93,18 @@ public enum GIFProcessor {
         let frames = try decode(url: targetURL)
         var swapped: [Frame] = []
         swapped.reserveCapacity(frames.count)
+        // Resolve the pick once and build one tracker for the whole
+        // animation; nil keeps the normal automatic/largest-face path when
+        // the user did not pick a face. Using the engine helper also catches
+        // a pick stored in engine.settings, and it chooses the threshold that
+        // fits the engine's identity embedding (CSCS needs a higher cut-off
+        // than standard ArcFace).
+        let pick = engine.effectiveFacePick(facePick)
+        let tracker = engine.makeFaceTracker(facePick: pick)
         for (i, frame) in frames.enumerated() {
             try Task.checkCancellation()
             let out = try engine.process(frame.image, sourceEmbedding: sourceEmbedding,
-                                         facePick: facePick)
+                                         facePick: pick, faceTracker: tracker)
             swapped.append(Frame(image: out, delay: frame.delay))
             onProgress(Double(i + 1) / Double(frames.count))
         }

@@ -7,7 +7,10 @@ public struct SwapSettings: Sendable, Equatable {
     public var manyFaces: Bool         // cf. globals.many_faces
     /// Face the user clicked in the target preview (normalized point, origin
     /// top-left). When set, only the face at that point is swapped; it takes
-    /// priority over `manyFaces` and the default largest-face choice.
+    /// priority over `manyFaces` and the default largest-face choice. In
+    /// sequenced jobs (video and GIF) the point selects the person on the
+    /// first frame, and `PickedFaceTracker` then follows that person's
+    /// identity instead of the point.
     public var facePick: FacePick?
     public var mouthMask: Bool         // cf. globals.mouth_mask
     public var poissonBlend: Bool      // cf. globals.poisson_blend (no native equivalent — feathered paste-back used)

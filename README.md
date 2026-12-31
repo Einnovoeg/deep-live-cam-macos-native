@@ -36,8 +36,12 @@ there is no Python runtime inside the app bundle.
   poster frame has more than one face, the preview shows a numbered box on
   each face. Click a face box to swap only that face; click it again to go
   back to the largest face. *Process every face* still swaps all faces, and
-  clicking a face while it is on switches to only that face. In a video the
-  picked spot is matched to the nearest face in every frame.
+  clicking a face while it is on switches to only that face. In a video or
+  animated GIF the clicked point chooses the person on the first frame; later
+  frames follow that person by face identity (ArcFace), so the swap stays on
+  the same person when people move or cross. If the picked person leaves the
+  frame, no face is swapped until they come back; the swap does not switch
+  just because another face is nearer the old click point.
 - **GIF mode** — choose an animated `.gif` as the target; every frame is swapped
   and written beside the target as `<name>_swapped_<swap-model>[_<enhancer>][_N].gif`
   with the original frame delays and loop count preserved.
@@ -148,9 +152,11 @@ Honest list — help is welcome on any of these:
   skipped) and it skips files whose names contain `_swapped_` (earlier swap
   results; files picked one by one with *Add images…* are still added), batch
   handles images and GIFs only (not videos), and GIF targets are not upscaled.
-- **Picked face in videos** is matched by position in each frame (there is no
-  identity tracker), so it can jump to another face if the picked person moves
-  far from that spot or another face passes through it.
+- **Picked-face tracking** uses the face-recognition embedding, not a full
+  body or re-identification model. It pauses when the picked person turns far
+  away, is heavily blurred or is hidden, and resumes when their face matches
+  again. It does not follow a person while their face is not visible. Help
+  with a stronger tracker is welcome.
 - **Live camera face picking**: the live camera preview still swaps the
   largest face (or every face with the toggle). Click-to-pick works on target
   previews (photos, GIFs and video poster frames).
@@ -274,7 +280,8 @@ Sources/DeepLiveCamCore/
                                     ModelIntegrity (SHA-256), InstalledModels,
                                     ModelCatalogUpdates
   Vision/                           RetinaFace, FaceAligner, Vision detection,
-                                    FaceSelection (picked-face matching)
+                                    FaceSelection (picked-face matching +
+                                    PickedFaceTracker identity tracking)
   Camera/                           AVFoundation camera manager
   Safety/                           On-device Foundation Model info probe
 Sources/DeepLiveCamNative/main.swift  CLI entry point

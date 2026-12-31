@@ -233,6 +233,42 @@ public final class SwapEngine: @unchecked Sendable {
     /// True when the selected swapper uses InsightFace's embedding map.
     public var usesEmbeddingMap: Bool { embeddingMap != nil }
 
+    /// Cosine similarity threshold `PickedFaceTracker` should use with this
+    /// engine's identity embedding.
+    ///
+    /// The standard ArcFace embedding separates people widely: measured on
+    /// real portraits, the same person scored 0.71–0.82 and different people
+    /// scored near 0.0, so the user's `similarityThreshold` (0.35 by default)
+    /// is a safe cut-off.
+    ///
+    /// The CSCS identity vector is the sum of its ArcFace and adapter outputs,
+    /// which raises the baseline similarity: measured on the same portraits,
+    /// different people scored 0.46–0.53 while the same person scored
+    /// 0.85–0.89. A 0.35 cut-off let the swap jump to the other person, so CSCS
+    /// uses at least 0.65. If the user set a stricter threshold, that wins.
+    public var faceTrackingThreshold: Float {
+        isCSCS ? max(settings.similarityThreshold, 0.65) : settings.similarityThreshold
+    }
+
+    /// The clicked-face pick that applies to a call: the explicit argument
+    /// when given, else the pick stored in `settings`. Sequenced jobs must use
+    /// this same value for both `makeFaceTracker` and every `process` frame,
+    /// so a direct caller that built the engine with a pick still gets
+    /// identity tracking instead of position matching.
+    public func effectiveFacePick(_ facePick: FacePick? = nil) -> FacePick? {
+        facePick ?? settings.facePick
+    }
+
+    /// Create one identity tracker for a whole video or GIF sequence when a
+    /// face is picked. Returns nil when no face is picked (normal largest-face
+    /// or every-face path). Pass the same pick from `effectiveFacePick(_:)`
+    /// and this tracker to every frame's `process` call. Each job owns its
+    /// tracker, so the warm cached engine keeps no per-job state.
+    public func makeFaceTracker(facePick: FacePick? = nil) -> PickedFaceTracker? {
+        guard effectiveFacePick(facePick) != nil else { return nil }
+        return PickedFaceTracker(similarityThreshold: faceTrackingThreshold)
+    }
+
     public var backendSummary: String {
         "\(swapModelName) (\(swapSize)px, \(swapBackend.rawValue)) · ArcFace: \(arcBackend.rawValue)"
     }
@@ -294,6 +330,35 @@ public final class SwapEngine: @unchecked Sendable {
         }
     }
 
+    /// Pick the face index for a frame with a click.
+    ///
+    /// Without a tracker (still image) this is the original nearest-box
+    /// match. With a tracker (video or GIF sequence), the first frame uses
+    /// the click point and records that face's identity embedding. Every
+    /// later frame ignores the click point and chooses the face whose identity
+    /// is closest to the recorded person; when nobody matches, nil means no
+    /// face is swapped for that frame instead of jumping to another person.
+    /// `embedding` returns the identity vector for a detection index, or nil
+    /// when that face has no usable landmarks/embedding.
+    private func pickedIndex(boxes: [CGRect], at point: FacePick,
+                             tracker: PickedFaceTracker?,
+                             embedding: (Int) -> [Float]?) -> Int? {
+        guard let tracker else {
+            return FaceSelection.pick(in: boxes, at: point)
+        }
+        if tracker.hasReference {
+            let vectors = boxes.indices.map { embedding($0) }
+            return tracker.match(vectors)?.index
+        }
+        guard let index = FaceSelection.pick(in: boxes, at: point) else { return nil }
+        if let vector = embedding(index), tracker.remember(vector) {
+            AppLog.line("face tracker: locked identity to the picked face")
+        } else {
+            AppLog.line("face tracker: no identity for the picked face; will retry")
+        }
+        return index
+    }
+
     /// RetinaFace detections (precise detector kps like the Python app),
     /// cached service, nil when the weight file is absent or fails.
     private func retinaDetections(in image: CGImage) -> [RetinaFaceService.Detection]? {
@@ -340,11 +405,24 @@ public final class SwapEngine: @unchecked Sendable {
             via = "vision"
         }
         AppLog.line("sourceEmbedding via \(via) (\(image.width)x\(image.height))")
+        return try identityEmbedding(fivePoints: kps, rgb: rgb)
+    }
+
+    /// Identity embedding for one face's five pixel keypoints.
+    ///
+    /// This is the same vector `sourceEmbedding(from:)` uses for the source
+    /// face, so the source swap and target-face tracking share one identity
+    /// path:
+    /// - CSCS swappers: L2-normalised outputs of the CSCS ArcFace model and
+    ///   identity adapter, added together (the sum is fed to cscs_256; no
+    ///   emap). FFHQ 5-point alignment, 112x112 [-1,1] input.
+    /// - All other swappers: the L2-normalised InsightFace ArcFace embedding
+    ///   (`w600k_r50.onnx`, "input.1" → "683"), 112x112 [-1,1] input.
+    ///
+    /// `PickedFaceTracker` normalises the vector again before cosine matching,
+    /// so both families can use the same tracker logic.
+    private func identityEmbedding(fivePoints kps: [CGPoint], rgb: RGB) throws -> [Float] {
         if isCSCS {
-            // CSCS pipeline (VisoMaster `recognize_cscs` / CSCS reference):
-            // FFHQ 5-point alignment, 112x112 [-1,1] crop, run the CSCS
-            // ArcFace model and the identity adapter, L2-normalise each and
-            // add them. The sum is fed directly to cscs_256 (no emap).
             guard let arc = cscsArcface, let adapter = cscsAdapter else {
                 throw SwapError.modelMissing(InstalledModels.cscsArcfaceName)
             }
@@ -397,19 +475,24 @@ public final class SwapEngine: @unchecked Sendable {
     /// in this order:
     /// 1. `facePick` (or `settings.facePick` when `facePick` is nil) — the
     ///    single face at the point clicked in the preview (the containing box,
-    ///    else the nearest box center). `EngineCache` engines are built without
-    ///    a pick, so callers pass the pick here to reuse a warm engine when the
-    ///    user clicks another face.
+    ///    else the nearest box center). For still images this matches by
+    ///    position. When `faceTracker` is passed (video and GIF frames), the
+    ///    first picked frame locks onto that face's identity embedding and
+    ///    later frames follow the same person by identity, so the swap does
+    ///    not jump when people move or cross. `EngineCache` engines are built
+    ///    without a pick, so callers pass the pick here to reuse a warm engine
+    ///    when the user clicks another face.
     /// 2. `settings.manyFaces` — every detected face.
     /// 3. Otherwise — the largest detected face.
     public func process(_ image: CGImage, sourceEmbedding: [Float],
-                        facePick: FacePick? = nil) throws -> CGImage {
+                        facePick: FacePick? = nil,
+                        faceTracker: PickedFaceTracker? = nil) throws -> CGImage {
         guard sourceEmbedding.count == swapEmbeddingDim else {
             throw SwapError.incompatibleModel(
                 "\(swapModelName) wants a \(swapEmbeddingDim)-D embedding, got \(sourceEmbedding.count)")
         }
         let latent = projectedLatent(sourceEmbedding)
-        let pick = facePick ?? settings.facePick
+        let pick = effectiveFacePick(facePick)
         var rgb = Self.rgbBytes(from: image)
         let original = rgb.pixels
         let size = CGSize(width: image.width, height: image.height)
@@ -424,11 +507,12 @@ public final class SwapEngine: @unchecked Sendable {
                 // RetinaFace boxes are pixels with a top-left origin; convert
                 // them to the same normalized space as the preview click.
                 let boxes = Self.normalizedRetinaBoxes(dets, imageSize: size)
-                if let index = FaceSelection.pick(in: boxes, at: pick) {
-                    picked = [dets[index]]
-                } else {
-                    picked = []
+                let index = pickedIndex(boxes: boxes, at: pick, tracker: faceTracker) { i in
+                    let det = dets[i]
+                    guard det.kps.count == 5 else { return nil }
+                    return try? identityEmbedding(fivePoints: det.kps, rgb: rgb)
                 }
+                picked = index.map { [dets[$0]] } ?? []
             } else if settings.manyFaces {
                 picked = dets
             } else if let one = dets.max(by: { $0.box.width * $0.box.height < $1.box.width * $1.box.height }) {
@@ -457,11 +541,12 @@ public final class SwapEngine: @unchecked Sendable {
             let targets: [FaceDetectionService.DetectedFace]
             if let pick {
                 let boxes = Self.normalizedVisionBoxes(faces)
-                if let index = FaceSelection.pick(in: boxes, at: pick) {
-                    targets = [faces[index]]
-                } else {
-                    targets = []
+                let index = pickedIndex(boxes: boxes, at: pick, tracker: faceTracker) { i in
+                    guard let pts = FaceAligner.fivePoints(for: faces[i],
+                                                           imageSize: size) else { return nil }
+                    return try? identityEmbedding(fivePoints: pts, rgb: rgb)
                 }
+                targets = index.map { [faces[$0]] } ?? []
             } else if settings.manyFaces {
                 targets = faces
             } else if let one = Self.prominentFace(in: faces) {

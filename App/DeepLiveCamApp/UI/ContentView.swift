@@ -395,8 +395,10 @@ struct ContentView: View {
     // MARK: - Face picking
 
     /// Normalized top-left click point for the face picked in the preview.
-    /// Nil while "Process every face" is on, outside image/video modes, or
-    /// when no face was picked.
+    /// Still images match the point once; videos and GIFs use it only on the
+    /// first frame to lock identity, then follow the same person across
+    /// frames. Nil while "Process every face" is on, outside image/video
+    /// modes, or when no face was picked.
     private var pickedFacePick: FacePick? {
         guard mode == .image || mode == .video, !settings.manyFaces,
               let index = pickedFaceIndex, targetFaces.indices.contains(index) else {
@@ -1096,7 +1098,12 @@ struct ContentView: View {
                     throw SwapJobError.noModels
                 }
                 let embedding = try engine.sourceEmbedding(from: sourceCG)
-                let snap = engine.settings
+                // `engine.settings` comes from the engine cache, which strips
+                // the preview pick. Put the picked face back so video jobs
+                // swap the face the user clicked and the identity tracker can
+                // lock onto that person on the first frame.
+                var videoSettings = engine.settings
+                videoSettings.facePick = snap.facePick
                 // Reserve a unique, model-tagged name beside the target. The
                 // empty placeholder is replaced atomically when encoding ends;
                 // the catch blocks remove it on error or cancel.
@@ -1105,7 +1112,7 @@ struct ContentView: View {
                 reservedURL = outURL
                 let final = try await processor.process(
                     input: targetURL, output: outURL,
-                    sourceEmbedding: embedding, engine: engine, settings: snap
+                    sourceEmbedding: embedding, engine: engine, settings: videoSettings
                 ) { fraction in
                     Task { @MainActor in
                         if case .working = self.job {

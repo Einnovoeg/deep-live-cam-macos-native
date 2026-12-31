@@ -5,10 +5,12 @@ import SwiftUI
 /// Target preview with clickable face boxes.
 ///
 /// When the target has more than one detected face, each face gets a numbered
-/// box over the preview. Clicking a box picks that face for the swap (the
-/// engine matches the picked point to the nearest face in every frame).
-/// Single-face and faceless targets show no boxes. Used for photos, GIF
-/// previews and the video poster frame.
+/// box over the preview. Clicking a box picks that face for the swap. In a
+/// still image the engine matches the clicked point once. In videos and GIFs
+/// the engine locks onto that face's identity on the first frame and follows
+/// the same person by identity across later frames, so the swap does not jump
+/// when people move or cross. Single-face and faceless targets show no boxes.
+/// Used for photos, GIF previews and the video poster frame.
 @available(macOS 15, *)
 struct TargetFacePreview: View {
     let image: NSImage
@@ -120,8 +122,8 @@ struct TargetFacePreview: View {
         .allowsHitTesting(interactive)
         .opacity(interactive ? 1 : 0.8)
         .help(selected
-              ? "Face \(number) is selected. Click it again to swap the largest face instead."
-              : "Swap only the face in box \(number) (face \(number) of \(faces.count)).")
+              ? "Face \(number) is selected. In videos and GIFs this person is followed across frames. Click it again to swap the largest face instead."
+              : "Swap only the face in box \(number) (face \(number) of \(faces.count)). In videos and GIFs this person is followed across frames.")
         .onHover { over in
             if over {
                 hoveredIndex = index

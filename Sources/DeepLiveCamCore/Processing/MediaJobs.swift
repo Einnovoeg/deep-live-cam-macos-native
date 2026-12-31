@@ -169,6 +169,17 @@ public final class VideoProcessor: @unchecked Sendable {
         }
         writer.startSession(atSourceTime: .zero)
 
+        // Resolve the pick once and build one identity tracker for the whole
+        // video. The clicked poster point chooses the person on the first
+        // picked frame; later frames follow that person's identity embedding
+        // so the swap stays on them when people move or cross. Nil keeps the
+        // normal largest/every-face path when the user did not pick a face.
+        // The engine helper also catches a pick stored in engine.settings and
+        // chooses the threshold for the engine's identity embedding (CSCS
+        // needs a higher cut-off than standard ArcFace).
+        let pick = engine.effectiveFacePick(settings.facePick)
+        let faceTracker = engine.makeFaceTracker(facePick: pick)
+
         var frames = 0
         var failed: (any Error)?
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
@@ -201,7 +212,8 @@ public final class VideoProcessor: @unchecked Sendable {
                     let swapped: CGImage
                     do {
                         swapped = try engine.process(cg, sourceEmbedding: sourceEmbedding,
-                                                     facePick: settings.facePick)
+                                                     facePick: pick,
+                                                     faceTracker: faceTracker)
                     } catch {
                         failed = error
                         break

@@ -58,7 +58,8 @@ there is no Python runtime inside the app bundle.
   swapper list. The app automatically runs its two companion files,
   `cscs_arcface_model.onnx` and `cscs_id_adapter.onnx`, to build the CSCS
   identity embedding (CSCS ArcFace + identity adapter). The Model Manager
-  shows when a companion file is missing and offers to install it.
+  shows when a companion file is missing or damaged and offers to download a
+  fresh copy.
 - **HyperSwap 256 swappers** — `hyperswap_1a_256.onnx`, `1b` and `1c`
   (FaceFusion Labs) are first-class swappers. The old download source removed
   them (HTTP 404), so the app now downloads them from the official FaceFusion
@@ -83,14 +84,23 @@ there is no Python runtime inside the app bundle.
   HuggingFace collection, see installed and on-disk sizes, download or remove
   individual files with resume support, and point the models / InsightFace
   folders at another drive.
-- **SHA-256 checksum verification** — every download is checked against the
-  SHA-256 checksum HuggingFace stores for the file, not only its byte size. A
-  bad download is deleted, and the error message says so, so you can download
-  it again. At app startup the selected catalog swap, enhancer and upscaler
-  files are checked in the background against their SHA-256; if one is
-  missing, empty, damaged or the wrong size, a red warning above the preview
-  shows the clear download-again message, with a button that opens the Model
-  Manager so you can download it again. When the Model Manager opens (and
+- **SHA-256 checksum verification** — every download is written to a temporary
+  `.part` file beside the final path, then checked against the exact byte size
+  and the SHA-256 checksum HuggingFace stores for the file. The final file is
+  replaced only after both checks pass, in one atomic step, so an existing
+  damaged file stays on disk until a good replacement is ready. A bad
+  temporary download is deleted, and the error message says so. A failed or
+  cancelled download keeps the existing file on disk. An interrupted or short
+  transfer keeps its partial `.part` file so the next try can resume; a
+  `.part` file that fails its SHA-256 check or has too many bytes is deleted.
+  Network, firewall and DNS errors show plain guidance (for example, allow
+  Deep Live Cam in LuLu), and the *Download again* / *Download* button stays
+  ready for a retry. At app startup the selected catalog swap (plus its two
+  companion files when it is a CSCS swapper), enhancer and upscaler files are
+  checked in the background against their SHA-256; if one is missing, empty,
+  damaged or the wrong size, a red warning above the preview shows the clear
+  download-again message, with a button that opens the Model Manager so you
+  can download it again. When the Model Manager opens (and
   when you press *Verify checksums*) it checks installed files in the
   background: good files show *SHA-256 OK*, and a damaged file shows a clear
   red message and a *Download again* button. The CLI command `--verify` runs

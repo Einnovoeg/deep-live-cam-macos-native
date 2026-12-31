@@ -160,18 +160,18 @@ public final class SwapEngine: @unchecked Sendable {
         embeddingMap = (cscs || hyper) ? nil : OnnxWeights.embeddingMap(at: swapPath)
 
         if cscs {
-            // CSCS needs two companion files next to the swapper: its own
-            // ArcFace identity model and the identity adapter.
-            let companions = ["cscs_arcface_model.onnx", "cscs_id_adapter.onnx"]
-            for file in companions
+            // CSCS needs its two companion files next to the swapper: its own
+            // ArcFace identity model and the identity adapter. The name list
+            // is shared with the startup check and the Model Manager.
+            for file in InstalledModels.companionNames(for: swapModelName)
                 where !fm.fileExists(atPath: modelsDir.appendingPathComponent(file).path) {
                 throw SwapError.modelMissing(file)
             }
             let arcPair = try Self.openSession(
-                path: modelsDir.appendingPathComponent("cscs_arcface_model.onnx").path,
+                path: modelsDir.appendingPathComponent(InstalledModels.cscsArcfaceName).path,
                 preferCoreML: true)
             let adapterPair = try Self.openSession(
-                path: modelsDir.appendingPathComponent("cscs_id_adapter.onnx").path,
+                path: modelsDir.appendingPathComponent(InstalledModels.cscsAdapterName).path,
                 preferCoreML: true)
             cscsArcface = arcPair.0
             cscsAdapter = adapterPair.0
@@ -346,7 +346,7 @@ public final class SwapEngine: @unchecked Sendable {
             // ArcFace model and the identity adapter, L2-normalise each and
             // add them. The sum is fed directly to cscs_256 (no emap).
             guard let arc = cscsArcface, let adapter = cscsAdapter else {
-                throw SwapError.modelMissing("cscs_arcface_model.onnx")
+                throw SwapError.modelMissing(InstalledModels.cscsArcfaceName)
             }
             guard let m = FaceAligner.alignTransform(fivePoints: kps,
                                                      template: .gfpgan, size: 112) else {

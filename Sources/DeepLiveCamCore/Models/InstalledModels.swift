@@ -80,14 +80,29 @@ public enum InstalledModels {
 
     // MARK: - Swapper companion files
 
-    /// Extra files a swapper needs next to it in the models folder. The CSCS
-    /// 256px swapper needs its own ArcFace identity model and identity adapter
-    /// (both are run automatically when cscs_256 is selected). Other swappers
-    /// return an empty list.
-    public static func companionEntries(for swapperName: String) -> [CatalogEntry] {
+    /// File name of the CSCS ArcFace identity model (a CSCS companion).
+    public static let cscsArcfaceName = "cscs_arcface_model.onnx"
+    /// File name of the CSCS identity adapter (a CSCS companion).
+    public static let cscsAdapterName = "cscs_id_adapter.onnx"
+
+    /// File names of the extra files a swapper needs next to it in the models
+    /// folder. The CSCS 256px swapper needs its own ArcFace identity model and
+    /// identity adapter, which `SwapEngine` loads automatically. Other
+    /// swappers return an empty list.
+    ///
+    /// This is the one list shared by the engine, the startup check and the
+    /// Model Manager, so they cannot drift apart.
+    public static func companionNames(for swapperName: String) -> [String] {
         guard swapperName.lowercased().contains("cscs") else { return [] }
-        return ["cscs_arcface_model.onnx", "cscs_id_adapter.onnx"]
-            .compactMap { ModelCatalog.entry(named: $0) }
+        return [cscsArcfaceName, cscsAdapterName]
+    }
+
+    /// Catalog entries for the extra files a swapper needs next to it. The
+    /// CSCS 256px swapper needs its own ArcFace identity model and identity
+    /// adapter (both are run automatically when cscs_256 is selected). Other
+    /// swappers return an empty list.
+    public static func companionEntries(for swapperName: String) -> [CatalogEntry] {
+        companionNames(for: swapperName).compactMap { ModelCatalog.entry(named: $0) }
     }
 
     /// Companion files for `swapperName` that are not installed yet.

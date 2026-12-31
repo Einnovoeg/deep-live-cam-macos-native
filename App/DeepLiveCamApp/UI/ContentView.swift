@@ -128,8 +128,9 @@ struct ContentView: View {
     @State private var swapperOptions: [CatalogEntry] = []
     /// Companion files (e.g. CSCS ArcFace + adapter) missing for the picked swapper.
     @State private var missingCompanions: [CatalogEntry] = []
-    /// Selected swap, enhancer or upscaler files that failed the startup
-    /// size / SHA-256 check. Shown as a red download-again warning.
+    /// Selected swap, its CSCS companion files, enhancer or upscaler files
+    /// that failed the startup size / SHA-256 check. Shown as a red
+    /// download-again warning.
     @State private var selectedModelProblems: [SelectedModelProblem] = []
     /// Token that drops a stale startup check when the selection changes.
     @State private var selectedModelCheckID = UUID()
@@ -260,7 +261,7 @@ struct ContentView: View {
                 Section("Models") {
                     Text(modelStatus).font(.caption).foregroundStyle(.secondary)
                     if !selectedModelProblems.isEmpty {
-                        Label("Selected model damaged — download it again.",
+                        Label(selectedModelSidebarWarning,
                               systemImage: "exclamationmark.triangle.fill")
                             .font(.caption2)
                             .foregroundStyle(.red)
@@ -323,8 +324,9 @@ struct ContentView: View {
         .onAppear {
             AppLog.line("launch: \(InstalledModels.summary())")
             refreshModels()
-            // Check the selected swap, enhancer and upscaler against their
-            // SHA-256 at startup, not only when the Model Manager opens.
+            // Check the selected swap, its CSCS companion files, enhancer
+            // and upscaler against their SHA-256 at startup, not only when
+            // the Model Manager opens.
             checkSelectedModels()
             if openModelManagerAtLaunch { showModelManager = true }
         }
@@ -1391,24 +1393,50 @@ struct ContentView: View {
         modelsLoaded = true
     }
 
-    /// Category the Model Manager should open on so the damaged selected
-    /// file's Download again row is visible immediately.
+    /// Category the Model Manager should open on so the damaged selected or
+    /// companion file's Download again row is visible immediately.
     private var selectedModelManagerCategory: ModelCategory {
         selectedModelProblems.first?.role.category ?? .swap
     }
 
-    /// Red warning above the preview when a selected model file failed the
-    /// startup size / SHA-256 check. It shows the same clear download-again
-    /// text as the Model Manager and opens the manager on that category.
+    /// True when every startup problem is a CSCS companion file rather than a
+    /// model the user picked directly.
+    private var selectedModelProblemsAreCompanionsOnly: Bool {
+        !selectedModelProblems.isEmpty
+            && selectedModelProblems.allSatisfy { $0.role == .companion }
+    }
+
+    /// Sidebar warning text: companion-only problems name the companion file.
+    private var selectedModelSidebarWarning: String {
+        selectedModelProblemsAreCompanionsOnly
+            ? "Companion file damaged — download it again."
+            : "Selected model damaged — download it again."
+    }
+
+    /// Banner title that is accurate for companion-only problems too.
+    private var selectedModelWarningTitle: String {
+        let count = selectedModelProblems.count
+        if selectedModelProblemsAreCompanionsOnly {
+            return count == 1
+                ? "A companion file for the selected swapper failed its check."
+                : "\(count) companion files for the selected swapper failed their checks."
+        }
+        return count == 1
+            ? "A selected model file failed its check."
+            : "\(count) selected model files failed their checks."
+    }
+
+    /// Red warning above the preview when a selected model file or CSCS
+    /// companion file failed the startup size / SHA-256 check. It shows the
+    /// same clear download-again text as the Model Manager and opens the
+    /// manager on that file's category.
     private var selectedModelWarning: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.title3)
                 .foregroundStyle(.red)
             VStack(alignment: .leading, spacing: 3) {
-                Text(selectedModelProblems.count == 1
-                     ? "A selected model file failed its check."
-                     : "\(selectedModelProblems.count) selected model files failed their checks.")
+                Text(selectedModelWarningTitle)
                     .font(.callout.weight(.semibold))
                 ForEach(selectedModelProblems) { problem in
                     Text(problem.text)
@@ -1431,9 +1459,10 @@ struct ContentView: View {
                 .stroke(Color.red.opacity(0.45), lineWidth: 1))
     }
 
-    /// Hash the selected swap, enhancer and upscaler files off the main
-    /// thread. A 150 ms delay lets back-to-back triggers settle first; the
-    /// token drops any result that belongs to an older selection.
+    /// Hash the selected swap, its CSCS companion files, enhancer and
+    /// upscaler files off the main thread. A 150 ms delay lets back-to-back
+    /// triggers settle first; the token drops any result that belongs to an
+    /// older selection.
     private func checkSelectedModels() {
         selectedModelCheckTask?.cancel()
         selectedModelProblems = []

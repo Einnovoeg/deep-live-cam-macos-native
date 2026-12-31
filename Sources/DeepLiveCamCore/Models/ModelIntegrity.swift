@@ -100,11 +100,14 @@ public enum ModelIntegrity {
     ///
     /// Explicit swap, enhancer and upscaler picks are checked in pipeline
     /// order. When the swapper is "Auto" the first inswapper candidate the
-    /// engine will load is checked instead. A missing or empty file and a file
-    /// with the wrong byte size are reported without hashing; a file with the
-    /// right size is hashed against the catalog SHA-256. Only selected catalog
-    /// files are checked, so unrelated damaged files do not raise a startup
-    /// warning.
+    /// engine will load is checked instead. When the resolved swapper is a
+    /// CSCS model, its catalog companion files (the CSCS ArcFace model and
+    /// identity adapter, which the engine loads automatically) are checked
+    /// right after the swapper. A missing or empty file and a file with the
+    /// wrong byte size are reported without hashing; a file with the right
+    /// size is hashed against the catalog SHA-256. Only selected files and the
+    /// companions their swapper needs are checked, so unrelated damaged files
+    /// do not raise a startup warning.
     ///
     /// This reads and hashes large files synchronously. Call it on a
     /// background task, not on the main thread. It checks `Task.isCancelled`
@@ -157,10 +160,24 @@ public enum ModelIntegrity {
             }
         }
 
+        // Companion files are loaded automatically by the engine for a CSCS
+        // swapper (ArcFace model + identity adapter). A damaged or missing
+        // companion breaks the swap just like a damaged swapper, so it gets
+        // the same download-again warning.
+        func checkCompanions(for swapperName: String) {
+            for companion in InstalledModels.companionEntries(for: swapperName) {
+                guard !Task.isCancelled else { return }
+                if let status = catalogStatus(companion.name, category: companion.category) {
+                    check(.companion, status)
+                }
+            }
+        }
+
         let swapName = swap?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let swapName, !swapName.isEmpty {
             if let status = catalogStatus(swapName, category: .swap) {
                 check(.swap, status)
+                checkCompanions(for: status.entry.name)
             }
         } else {
             // Auto follows the engine's own candidate order: the first file
@@ -171,6 +188,7 @@ public enum ModelIntegrity {
                 fm.fileExists(atPath: modelsRoot.appendingPathComponent($0).path)
             }), let status = catalogStatus(actual, category: .swap) {
                 check(.swap, status)
+                checkCompanions(for: status.entry.name)
             }
         }
         if let status = catalogStatus(enhancer, category: .enhancer) { check(.enhancer, status) }
@@ -182,6 +200,10 @@ public enum ModelIntegrity {
 /// Role of a model file selected for the pipeline.
 public enum SelectedModelRole: String, Sendable, CaseIterable {
     case swap = "Swap model"
+    /// Extra file a swapper needs (for example the CSCS ArcFace model and
+    /// identity adapter). It is listed under Face analysis in the Model
+    /// Manager, so the warning opens that category for a bad companion.
+    case companion = "Companion file"
     case enhancer = "Enhancer"
     case upscaler = "Upscaler"
 
@@ -189,6 +211,7 @@ public enum SelectedModelRole: String, Sendable, CaseIterable {
     public var category: ModelCategory {
         switch self {
         case .swap: return .swap
+        case .companion: return .analysis
         case .enhancer: return .enhancer
         case .upscaler: return .upscaler
         }
@@ -214,7 +237,8 @@ public struct SelectedModelProblem: Sendable, Equatable, Identifiable {
     public var text: String { "\(role.rawValue) \(name): \(message)" }
 }
 
-/// Outcome of checking the selected swap, enhancer and upscaler files.
+/// Outcome of checking the selected swap, companion, enhancer and upscaler
+/// files.
 public struct SelectedModelCheckResult: Sendable, Equatable {
     /// Selected files that failed; empty when every checked file is good.
     public let problems: [SelectedModelProblem]

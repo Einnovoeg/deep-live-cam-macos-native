@@ -340,25 +340,11 @@ final class ModelManagerViewModel {
         }
     }
 
-    /// Delete a damaged file (and its cached checksum), then download a fresh
-    /// copy from HuggingFace.
+    /// Download a fresh copy for a damaged file. The old file stays on disk
+    /// until the new copy passes its size and SHA-256 checks and replaces it
+    /// in one atomic step, so a failed or blocked download keeps the damaged
+    /// row and its Download again button ready for a retry.
     func redownload(_ entry: CatalogEntry) {
-        guard !busy else { return }
-        cancelVerification()
-        let modelsRoot = ModelStore.modelsRoot()
-        let insightRoot = ModelStore.insightfaceRoot()
-        do {
-            try ModelDownloader().remove(entry, modelsRoot: modelsRoot,
-                                         insightfaceRoot: insightRoot)
-        } catch {
-            message = error.localizedDescription
-            messageIsError = true
-            return
-        }
-        let url = ModelCatalog.localURL(entry, modelsRoot: modelsRoot,
-                                        insightfaceRoot: insightRoot)
-        Self.checksumCache[url.path] = nil
-        refresh()
         download([entry], force: true)
     }
 
@@ -391,16 +377,39 @@ final class ModelManagerViewModel {
     }
 
     /// Companion files a swapper needs (CSCS: ArcFace model + identity adapter)
-    /// that are not installed yet.
-    func missingCompanions(for entry: CatalogEntry) -> [CatalogEntry] {
-        InstalledModels.missingCompanions(for: entry.name)
+    /// that are missing, have the wrong size, or failed their SHA-256 check.
+    /// Uses the verified row statuses, so the background checksum pass is
+    /// reused and no extra hashing runs on the main thread.
+    func companionNeeds(for entry: CatalogEntry) -> [CatalogEntry] {
+        InstalledModels.companionEntries(for: entry.name).filter { companion in
+            guard let status = statuses.first(where: { $0.entry.id == companion.id }) else {
+                return false
+            }
+            return !status.installed || status.damaged
+        }
     }
 
-    /// Download the missing companion files for a swapper entry.
+    /// Companion files for `entry` that are not installed at all.
+    func missingCompanions(for entry: CatalogEntry) -> [CatalogEntry] {
+        InstalledModels.companionEntries(for: entry.name).filter { companion in
+            statuses.first(where: { $0.entry.id == companion.id })?.installed != true
+        }
+    }
+
+    /// Companion files for `entry` that are on disk but failed their size or
+    /// SHA-256 check (the background verification fills in the checksum).
+    func damagedCompanions(for entry: CatalogEntry) -> [CatalogEntry] {
+        InstalledModels.companionEntries(for: entry.name).filter { companion in
+            statuses.first(where: { $0.entry.id == companion.id })?.damaged == true
+        }
+    }
+
+    /// Download the missing or damaged companion files for a swapper entry.
+    /// A damaged file stays on disk until the new copy passes its checks.
     func downloadCompanions(for entry: CatalogEntry) {
-        let missing = missingCompanions(for: entry)
-        guard !missing.isEmpty else { return }
-        download(missing)
+        let needs = companionNeeds(for: entry)
+        guard !needs.isEmpty else { return }
+        download(needs)
     }
 
     func cancel() {
@@ -818,26 +827,31 @@ struct ModelManagerView: View {
                 }
                 // Swappers that need extra files (CSCS needs its own ArcFace
                 // model and identity adapter) show their dependency state here.
-                if !InstalledModels.companionEntries(for: status.entry.name).isEmpty {
+                if status.entry.category == .swap,
+                   !InstalledModels.companionEntries(for: status.entry.name).isEmpty {
+                    let needs = model.companionNeeds(for: status.entry)
                     let missing = model.missingCompanions(for: status.entry)
+                    let damaged = model.damagedCompanions(for: status.entry)
                     HStack(spacing: 6) {
-                        Image(systemName: missing.isEmpty
+                        Image(systemName: needs.isEmpty
                               ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                             .font(.caption2)
-                            .foregroundStyle(missing.isEmpty ? Color.green : Color.orange)
-                        Text(missing.isEmpty
-                             ? "Companion files installed"
-                             : "Also needs: \(missing.map(\.name).joined(separator: ", "))")
+                            .foregroundStyle(needs.isEmpty ? Color.green : Color.orange)
+                        Text(companionStatusText(missing: missing, damaged: damaged))
                             .font(.caption2).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
-                        if !missing.isEmpty {
-                            Button("Install companion files") {
+                        if !needs.isEmpty {
+                            Button(damaged.isEmpty ? "Install companion files"
+                                                   : "Download companion files") {
                                 model.downloadCompanions(for: status.entry)
                             }
                             .controlSize(.small)
                             .disabled(model.busy)
-                            .help("Download the CSCS ArcFace model and identity adapter "
-                                  + "that cscs_256 needs to run.")
+                            .help(damaged.isEmpty
+                                  ? "Download the CSCS ArcFace model and identity adapter "
+                                    + "that cscs_256 needs to run."
+                                  : "Download the missing or damaged CSCS ArcFace model and "
+                                    + "identity adapter that cscs_256 needs to run.")
                         }
                     }
                 }
@@ -860,7 +874,7 @@ struct ModelManagerView: View {
                     if status.installed, status.damaged {
                         Button("Download again") { model.redownload(status.entry) }
                             .disabled(model.busy)
-                            .help("Delete the damaged file and download a fresh copy from HuggingFace (checked by SHA-256).")
+                            .help("Download a fresh copy from HuggingFace. The current file stays until the new copy passes its SHA-256 check, then it is replaced.")
                     } else if !status.installed {
                         Button("Download") { model.download([status.entry]) }
                             .disabled(model.busy)
@@ -875,6 +889,25 @@ struct ModelManagerView: View {
             }
         }
         .padding(.vertical, 3)
+    }
+
+    /// Dependency line for a swapper that needs companion files. Missing and
+    /// damaged companions get different wording so the install hint stays the
+    /// same and a damaged companion gets the download-again warning.
+    private func companionStatusText(missing: [CatalogEntry],
+                                     damaged: [CatalogEntry]) -> String {
+        let missingNames = missing.map(\.name).joined(separator: ", ")
+        let damagedNames = damaged.map(\.name).joined(separator: ", ")
+        switch (missing.isEmpty, damaged.isEmpty) {
+        case (true, true):
+            return "Companion files installed"
+        case (false, true):
+            return "Also needs: \(missingNames)"
+        case (true, false):
+            return "Damaged companion files — download again: \(damagedNames)"
+        case (false, false):
+            return "Also needs: \(missingNames) · Damaged — download again: \(damagedNames)"
+        }
     }
 
     // MARK: - Engine pickers
